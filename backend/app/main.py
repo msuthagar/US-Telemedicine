@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
 
 from app.core.config import (
     ALLOWED_NON_CONTROLLED_CONDITIONS,
@@ -11,8 +12,8 @@ from app.core.config import (
     settings,
 )
 from app.core.database import Base, SessionLocal, check_db_connection, check_redis_connection, engine
-from app.core.seed import seed_demo_data
-from app.routers import admin, appointments, auth, doctors, patients
+from app.core.seed import ensure_v2_demo_data, seed_demo_data
+from app.routers import admin, appointments, auth, doctors, patients, retell
 from app.services.noshow_service import sweep_expired_waiting_room_appointments
 
 scheduler = BackgroundScheduler()
@@ -31,9 +32,22 @@ def _scheduled_noshow_sweep():
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    # Safe additive migration for existing local Postgres/SQLite tables
+    with engine.begin() as conn:
+        try:
+            conn.execute(
+                text(
+                    "ALTER TABLE patient_lab_reports "
+                    "ADD COLUMN IF NOT EXISTS document_type VARCHAR(48) NOT NULL DEFAULT 'Lab Report'"
+                )
+            )
+        except Exception:
+            pass
+
     db = SessionLocal()
     try:
         seed_demo_data(db)
+        ensure_v2_demo_data(db)
     finally:
         db.close()
 
@@ -47,8 +61,8 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title=settings.APP_NAME,
-    version="1.0.0",
-    description="US Telemedicine — 50-State HIPAA-Ready Marketplace & AI Clinical Platform",
+    version="1.1.0",
+    description="US Telemedicine — 50-State HIPAA-Ready Marketplace, Clinical Workspace & Retell AI Reception",
     lifespan=lifespan,
 )
 
@@ -82,6 +96,7 @@ app.include_router(doctors.router, prefix=settings.API_V1_PREFIX)
 app.include_router(patients.router, prefix=settings.API_V1_PREFIX)
 app.include_router(appointments.router, prefix=settings.API_V1_PREFIX)
 app.include_router(admin.router, prefix=settings.API_V1_PREFIX)
+app.include_router(retell.router, prefix=settings.API_V1_PREFIX)
 
 
 @app.get("/health")

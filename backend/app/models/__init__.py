@@ -9,6 +9,7 @@ from app.models.clinical import (
     PatientVitalLog,
     PaymentTransaction,
     Prescription,
+    RetellCallLog,
 )
 
 __all__ = [
@@ -25,4 +26,5 @@ __all__ = [
     "PatientLabReport",
     "PatientVitalLog",
     "PaymentTransaction",
+    "RetellCallLog",
 ]

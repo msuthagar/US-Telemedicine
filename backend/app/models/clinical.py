@@ -138,6 +138,7 @@ class PatientLabReport(Base):
     patient_id: Mapped[str] = mapped_column(String(36), ForeignKey("patient_profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     appointment_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("appointments.id", ondelete="SET NULL"), nullable=True)
     title: Mapped[str] = mapped_column(String(160), nullable=False)
+    document_type: Mapped[str] = mapped_column(String(48), default="Lab Report", nullable=False)
     file_path: Mapped[str] = mapped_column(String(255), nullable=False)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -182,4 +183,29 @@ class PaymentTransaction(Base):
     status: Mapped[str] = mapped_column(String(24), default="paid", nullable=False)  # paid | refunded | waived | pending
     stripe_payment_intent_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     insurance_claim_eligible: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class RetellCallLog(Base):
+    __tablename__ = "retell_call_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    retell_call_id: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, index=True)
+    patient_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("patient_profiles.id", ondelete="SET NULL"), nullable=True, index=True)
+    doctor_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("doctor_profiles.id", ondelete="SET NULL"), nullable=True, index=True)
+    appointment_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("appointments.id", ondelete="SET NULL"), nullable=True)
+    call_type: Mapped[str] = mapped_column(String(24), default="web_call", nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="completed", nullable=False, index=True)
+    caller_name: Mapped[str] = mapped_column(String(160), default="Patient", nullable=False)
+    caller_phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    patient_state: Mapped[str | None] = mapped_column(String(2), nullable=True)
+    requested_specialty: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    requested_condition: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    preferred_time_note: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    call_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    transcript: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    extracted_data: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    reviewed_by_doctor: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)

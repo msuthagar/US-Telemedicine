@@ -69,7 +69,7 @@ class Settings(BaseSettings):
     NOSHOW_GRACE_MINUTES: int = 15
 
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
 
     STRIPE_SECRET_KEY: str = "sk_test_local_mock"
     STRIPE_WEBHOOK_SECRET: str = "whsec_local_mock"
@@ -78,6 +78,11 @@ class Settings(BaseSettings):
     VIDEO_BASE_URL: str = "https://meet.jit.si"
     FRONTEND_ORIGIN: str = "http://localhost:5173"
     ADMIN_INTERNAL_PREFIX: str = "/internal-admin"
+
+    RETELL_API_KEY: str = ""
+    RETELL_AGENT_ID: str = ""
+    RETELL_FROM_NUMBER: str = ""
+    RETELL_WEBHOOK_SECRET: str = ""
 
     UPLOAD_ROOT: Path = BACKEND_ROOT / "uploads"
     MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024  # 10 MB

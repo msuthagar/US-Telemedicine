@@ -11,27 +11,40 @@ from app.services.red_flag_gate import detect_controlled_substances, evaluate_re
 
 def _has_real_gemini_key() -> bool:
     key = (settings.GEMINI_API_KEY or "").strip()
-    return bool(key) and key.startswith("AIza")
+    if not key or "your-google-ai-studio-key" in key.lower():
+        return False
+    return len(key) >= 20
 
 
 def _call_gemini_json(prompt: str) -> dict[str, Any] | None:
     if not _has_real_gemini_key():
         return None
-    try:
-        from google import genai
+    from google import genai
 
-        client = genai.Client(api_key=settings.GEMINI_API_KEY)
-        response = client.models.generate_content(
-            model=settings.GEMINI_MODEL,
-            contents=prompt,
-        )
-        raw = (response.text or "").strip()
-        match = re.search(r"\{[\s\S]*\}", raw)
-        if not match:
-            return None
-        return json.loads(match.group(0))
-    except Exception:
-        return None
+    key = settings.GEMINI_API_KEY.strip()
+    candidates = []
+    for m in (settings.GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"):
+        if m and m not in candidates:
+            candidates.append(m)
+
+    client = genai.Client(api_key=key)
+    for model_name in candidates:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+            )
+            raw = (getattr(response, "text", None) or "").strip()
+            match = re.search(r"\{[\s\S]*\}", raw)
+            if not match:
+                continue
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                parsed["_gemini_model"] = model_name
+                return parsed
+        except Exception:
+            continue
+    return None
 
 
 # ---------------- 1. Built-In AI Medical Scribe (SOAP + ICD-10) ----------------
@@ -54,6 +67,7 @@ def generate_soap_note(
     ai_data = _call_gemini_json(prompt)
     if ai_data and "subjective" in ai_data:
         ai_data["ai_generated"] = True
+        ai_data["ai_source"] = f"gemini_live ({ai_data.pop('_gemini_model', settings.GEMINI_MODEL)})"
         return ai_data
 
     # Deterministic structured US SOAP fallback (offline/local dev without API key)
@@ -74,6 +88,7 @@ def generate_soap_note(
         "icd10_codes": codes,
         "patient_instructions_en": "Follow your prescribed care plan carefully, complete the full course of medication if prescribed, and log your daily vitals in the Patient Portal. Seek urgent care or dial 911 if symptoms rapidly worsen.",
         "ai_generated": True,
+        "ai_source": "clinical_fallback",
     }
 
 
@@ -167,15 +182,21 @@ def generate_doctor_only_draft_rx(
     patient_allergies: str,
     current_medications: str,
     preferred_language: str,
+    doctor_hint: str = "",
 ) -> dict[str, Any]:
+    hint_line = f"\nDoctor Direction / Preferred Medication: {doctor_hint.strip()}" if (doctor_hint or "").strip() else ""
     prompt = (
-        "You are assisting a US-licensed physician. Propose ONE non-controlled first-line outpatient medication draft "
-        "respecting patient allergies and active medications. NEVER suggest any DEA controlled substance. "
-        "Return strict JSON: {medication_name, generic_name, dosage, frequency, duration_days, quantity, instructions_en}.\n"
+        "You are assisting a US-licensed physician. Propose ONE non-controlled outpatient medication draft "
+        "respecting patient allergies, active medications, and the doctor's direction if given. "
+        "NEVER suggest any DEA controlled substance. "
+        "Return strict JSON with exact keys: "
+        "{medication_name, generic_name, dosage, frequency, duration_days, quantity, instructions_en}. "
+        "duration_days and quantity must be integers.\n"
         f"Condition: {condition_category}\nBrief: {clinical_brief_en}\n"
-        f"Allergies: {patient_allergies}\nCurrent Meds: {current_medications}"
+        f"Allergies: {patient_allergies}\nCurrent Meds: {current_medications}{hint_line}"
     )
     ai_data = _call_gemini_json(prompt)
+    used_live_model = ai_data.pop("_gemini_model", None) if isinstance(ai_data, dict) else None
 
     if not ai_data or not ai_data.get("medication_name"):
         allergy_low = (patient_allergies or "").lower()
@@ -222,7 +243,7 @@ def generate_doctor_only_draft_rx(
         "allergy_alert_details": safety["allergy_alert_details"],
         "interaction_alert_details": safety["interaction_alert_details"],
         "generic_cost_saver_alert": safety["generic_cost_saver_alert"],
-        "ai_disclosure_badge": "AI-Assisted Draft Prescription (Doctor-Only — Hidden from Patient until Clinician Signature)",
+        "ai_disclosure_badge": (f"Gemini Live AI Draft ({used_live_model}) — Doctor-Only, Clinician Signature Required" if used_live_model else "AI-Assisted Draft Prescription (Doctor-Only — Clinician Signature Required)"),
     }
 
 

@@ -62,6 +62,21 @@ class SoapSignRequest(BaseModel):
     patient_instructions_en: str
 
 
+class DraftRxRequest(BaseModel):
+    doctor_hint: str = ""
+
+
+class ManualPrescriptionCreate(BaseModel):
+    medication_name: str = Field(min_length=1, max_length=160)
+    generic_name: str | None = None
+    dosage: str = Field(min_length=1, max_length=80)
+    frequency: str = Field(min_length=1, max_length=120)
+    duration_days: int = Field(default=7, ge=1, le=180)
+    quantity: int = Field(default=14, ge=1, le=360)
+    refills: int = Field(default=0, ge=0, le=6)
+    instructions_en: str = Field(min_length=2)
+
+
 class PrescriptionSignRequest(BaseModel):
     medication_name: str
     generic_name: str | None = None
@@ -92,6 +107,18 @@ def _serialize_appointment(db: Session, a: Appointment) -> dict:
     pat_u = db.get(User, pat.user_id) if pat else None
     doc_u = db.get(User, doc.user_id) if doc else None
     ws = compute_waiting_room_status(a)
+    docs_count = len(
+        db.execute(select(PatientLabReport.id).where(PatientLabReport.appointment_id == a.id)).scalars().all()
+    )
+    rx_count = len(
+        db.execute(
+            select(Prescription.id).where(
+                Prescription.appointment_id == a.id,
+                Prescription.visible_to_patient.is_(True),
+                Prescription.status != "ai_draft",
+            )
+        ).scalars().all()
+    )
 
     return {
         "id": a.id,
@@ -124,6 +151,8 @@ def _serialize_appointment(db: Session, a: Appointment) -> dict:
         "payment_status": a.payment_status,
         "amount_paid_usd": float(a.amount_paid_usd),
         "waiting_room": ws,
+        "documents_count": docs_count,
+        "prescriptions_count": rx_count,
         "created_at": a.created_at.isoformat(),
     }
 
@@ -220,13 +249,7 @@ def create_appointment(
     else:
         charge_usd = base_fee
 
-    # 6. Pre-Visit English Clinical Brief via Bilingual Bridge
-    brief_res = process_bilingual_patient_message(
-        message_text=payload.chief_complaint,
-        source_language=payload.preferred_language,
-        condition_category=payload.condition_category,
-    )
-
+    # 6. Save patient chief complaint directly (no patient-side Gemini API call)
     appt_id = str(uuid.uuid4())
     appt = Appointment(
         id=appt_id,
@@ -241,7 +264,7 @@ def create_appointment(
         condition_category=payload.condition_category,
         chief_complaint=payload.chief_complaint,
         preferred_language=payload.preferred_language,
-        ai_previsit_brief_en=brief_res["clinical_brief_en"],
+        ai_previsit_brief_en=None,
         video_room_url=build_video_room_url(appt_id) if payload.visit_type == "live_video" else None,
         payment_method=payload.payment_method,
         payment_status="paid",
@@ -249,15 +272,15 @@ def create_appointment(
     )
     db.add(appt)
 
-    # Record initial intake message in async thread
+    # Record initial patient message directly in consult thread
     db.add(
         AsyncConsultMessage(
             appointment_id=appt_id,
             sender_role="patient",
             original_language=payload.preferred_language,
             original_text=payload.chief_complaint,
-            translated_en_text=brief_res["translated_en_text"],
-            ai_disclosure_badge=brief_res["ai_disclosure_badge"],
+            translated_en_text=payload.chief_complaint,
+            ai_disclosure_badge=None,
         )
     )
 
@@ -404,10 +427,7 @@ async def post_consult_message(
 
     if current_user.role == "patient":
         src_lang = language or appt.preferred_language
-        bridge = process_bilingual_patient_message(
-            message_text=text, source_language=src_lang, condition_category=appt.condition_category
-        )
-        rf = bridge["red_flag"]
+        rf = evaluate_red_flags(text)
         if rf.get("triggered"):
             db.add(
                 AsyncConsultMessage(
@@ -416,7 +436,7 @@ async def post_consult_message(
                     original_language=src_lang,
                     original_text=text,
                     red_flag_triggered=True,
-                    ai_disclosure_badge="Deterministic 911/988 Emergency Gate — AI Bypassed",
+                    ai_disclosure_badge="Deterministic 911/988 Emergency Gate",
                 )
             )
             db.commit()
@@ -427,27 +447,25 @@ async def post_consult_message(
             sender_role="patient",
             original_language=src_lang,
             original_text=text,
-            translated_en_text=bridge["translated_en_text"],
+            translated_en_text=text,
             attachment_path=attachment_path,
             attachment_original_name=attachment_name,
-            ai_disclosure_badge=bridge["ai_disclosure_badge"],
+            ai_disclosure_badge=None,
         )
-        appt.ai_previsit_brief_en = bridge["clinical_brief_en"]
         db.add(msg)
         db.commit()
         db.refresh(msg)
     else:
-        translated_pat = translate_doctor_instructions(text, appt.preferred_language)
         msg = AsyncConsultMessage(
             appointment_id=appt.id,
             sender_role="doctor",
             original_language="English",
             original_text=text,
             translated_en_text=text,
-            translated_patient_text=translated_pat,
+            translated_patient_text=text,
             attachment_path=attachment_path,
             attachment_original_name=attachment_name,
-            ai_disclosure_badge=f"Clinician Message Translated to {appt.preferred_language}",
+            ai_disclosure_badge=None,
         )
         db.add(msg)
         db.commit()
@@ -496,8 +514,28 @@ def get_doctor_patient_context(
             "preferred_pharmacy_address": pat.preferred_pharmacy_address,
             "preferred_pharmacy_ncpdp_id": pat.preferred_pharmacy_ncpdp_id,
         },
+        "documents": [
+            {
+                "id": l.id,
+                "appointment_id": l.appointment_id,
+                "title": l.title,
+                "document_type": getattr(l, "document_type", "Lab Report") or "Lab Report",
+                "original_filename": l.original_filename,
+                "mime_type": l.mime_type,
+                "created_at": l.created_at.isoformat(),
+            }
+            for l in labs
+        ],
         "labs": [
-            {"id": l.id, "title": l.title, "original_filename": l.original_filename, "flagged_values": l.flagged_values, "ai_explanation_en": l.ai_explanation_en}
+            {
+                "id": l.id,
+                "appointment_id": l.appointment_id,
+                "title": l.title,
+                "document_type": getattr(l, "document_type", "Lab Report") or "Lab Report",
+                "original_filename": l.original_filename,
+                "mime_type": l.mime_type,
+                "created_at": l.created_at.isoformat(),
+            }
             for l in labs
         ],
         "recent_vitals": [
@@ -643,6 +681,7 @@ def list_appointment_prescriptions(
 def create_doctor_only_ai_draft_rx(
     appointment_id: str,
     request: Request,
+    payload: DraftRxRequest | None = None,
     current_user: User = Depends(require_roles("doctor")),
     db: Session = Depends(get_db),
 ):
@@ -658,6 +697,7 @@ def create_doctor_only_ai_draft_rx(
         patient_allergies=pat.allergies,
         current_medications=pat.current_medications,
         preferred_language=appt.preferred_language,
+        doctor_hint=(payload.doctor_hint if payload else ""),
     )
 
     rx = Prescription(
@@ -716,6 +756,90 @@ def create_doctor_only_ai_draft_rx(
         "generic_cost_saver_alert": rx.generic_cost_saver_alert,
         "ai_disclosure_badge": rx.ai_disclosure_badge,
     }
+
+
+@router.post("/{appointment_id}/prescriptions/manual", status_code=201)
+def create_manual_prescription_draft(
+    appointment_id: str,
+    payload: ManualPrescriptionCreate,
+    request: Request,
+    current_user: User = Depends(require_roles("doctor")),
+    db: Session = Depends(get_db),
+):
+    """Allows a doctor to manually add another medicine to the visit (runs DEA & allergy safety checks)."""
+    appt = db.get(Appointment, appointment_id)
+    if not appt:
+        raise HTTPException(status_code=404, detail="Appointment not found.")
+    pat, doc = _ensure_participant(db, appt, current_user)
+
+    dea = detect_controlled_substances(payload.medication_name)
+    if dea["blocked"]:
+        raise HTTPException(status_code=422, detail=dea["message"])
+
+    safety = run_prescription_safety_checks(
+        medication_name=payload.medication_name,
+        patient_allergies=pat.allergies,
+        current_medications=pat.current_medications,
+    )
+
+    rx = Prescription(
+        appointment_id=appt.id,
+        patient_id=pat.id,
+        doctor_id=doc.id,
+        status="ai_draft",
+        visible_to_patient=False,
+        medication_name=payload.medication_name.strip(),
+        generic_name=(payload.generic_name or "").strip() or safety["suggested_generic_name"],
+        dosage=payload.dosage.strip(),
+        frequency=payload.frequency.strip(),
+        duration_days=int(payload.duration_days),
+        quantity=int(payload.quantity),
+        refills=int(payload.refills),
+        pharmacy_name=pat.preferred_pharmacy_name or "CVS Pharmacy (Patient Preferred)",
+        pharmacy_address=pat.preferred_pharmacy_address or f"{appt.patient_physical_state} Local Retail Pharmacy",
+        pharmacy_ncpdp_id=pat.preferred_pharmacy_ncpdp_id,
+        instructions_en=payload.instructions_en.strip(),
+        instructions_translated=None,
+        allergy_alert_triggered=safety["allergy_alert_triggered"],
+        allergy_alert_details=safety["allergy_alert_details"],
+        interaction_alert_details=safety["interaction_alert_details"],
+        generic_cost_saver_alert=safety["generic_cost_saver_alert"],
+        ai_disclosure_badge="Clinician Manual Draft — Ready for Review and Signature",
+    )
+    db.add(rx)
+    db.commit()
+    db.refresh(rx)
+
+    record_audit_event(
+        db,
+        action="DOCTOR_MANUAL_RX_DRAFT_CREATED",
+        resource_type="prescription",
+        resource_id=rx.id,
+        actor_user_id=current_user.id,
+        actor_role="doctor",
+        ip_address=request.client.host if request.client else None,
+        details={"medication": rx.medication_name, "allergy_alert": rx.allergy_alert_triggered},
+    )
+    return {"id": rx.id, "status": rx.status, "medication_name": rx.medication_name}
+
+
+@router.delete("/{appointment_id}/prescriptions/{rx_id}")
+def delete_unsigned_prescription_draft(
+    appointment_id: str,
+    rx_id: str,
+    current_user: User = Depends(require_roles("doctor")),
+    db: Session = Depends(get_db),
+):
+    appt = db.get(Appointment, appointment_id)
+    rx = db.get(Prescription, rx_id)
+    if not appt or not rx or rx.appointment_id != appt.id:
+        raise HTTPException(status_code=404, detail="Prescription draft not found.")
+    _ensure_participant(db, appt, current_user)
+    if rx.status == "sent_erx" or rx.visible_to_patient:
+        raise HTTPException(status_code=400, detail="Signed prescriptions cannot be deleted.")
+    db.delete(rx)
+    db.commit()
+    return {"deleted": True, "id": rx_id}
 
 
 @router.post("/{appointment_id}/prescriptions/{rx_id}/sign")
@@ -877,4 +1001,118 @@ def export_visit_fhir(
         notes=notes,
         prescriptions=rxs,
         vitals=vitals,
+    )
+
+
+@router.get("/{appointment_id}/details")
+def get_appointment_details(
+    appointment_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Returns full visit details for the click-to-view modal: health condition, signed clinical summary, visit documents, and prescribed tablets."""
+    appt = db.get(Appointment, appointment_id)
+    if not appt:
+        raise HTTPException(status_code=404, detail="Appointment not found.")
+    pat, _ = _ensure_participant(db, appt, current_user)
+
+    visit_docs = db.execute(
+        select(PatientLabReport)
+        .where(PatientLabReport.patient_id == pat.id, PatientLabReport.appointment_id == appt.id)
+        .order_by(desc(PatientLabReport.created_at))
+    ).scalars().all()
+
+    notes = db.execute(
+        select(ClinicalNote).where(ClinicalNote.appointment_id == appt.id).order_by(desc(ClinicalNote.created_at))
+    ).scalars().all()
+
+    rx_stmt = select(Prescription).where(Prescription.appointment_id == appt.id)
+    if current_user.role == "patient":
+        rx_stmt = rx_stmt.where(Prescription.visible_to_patient.is_(True), Prescription.status != "ai_draft")
+    rxs = db.execute(rx_stmt.order_by(desc(Prescription.created_at))).scalars().all()
+
+    return {
+        "appointment": _serialize_appointment(db, appt),
+        "clinical_notes": [
+            {
+                "id": n.id,
+                "subjective": n.subjective,
+                "objective": n.objective,
+                "assessment": n.assessment,
+                "plan": n.plan,
+                "icd10_codes": n.icd10_codes,
+                "patient_instructions_en": n.patient_instructions_en,
+                "reviewed_at": n.reviewed_at.isoformat() if n.reviewed_at else None,
+            }
+            for n in notes
+        ],
+        "documents": [
+            {
+                "id": d.id,
+                "appointment_id": d.appointment_id,
+                "title": d.title,
+                "document_type": getattr(d, "document_type", "Lab Report") or "Lab Report",
+                "original_filename": d.original_filename,
+                "mime_type": d.mime_type,
+                "created_at": d.created_at.isoformat(),
+            }
+            for d in visit_docs
+        ],
+        "prescriptions": [
+            {
+                "id": rx.id,
+                "status": rx.status,
+                "medication_name": rx.medication_name,
+                "generic_name": rx.generic_name,
+                "dosage": rx.dosage,
+                "frequency": rx.frequency,
+                "duration_days": rx.duration_days,
+                "quantity": rx.quantity,
+                "refills": rx.refills,
+                "pharmacy_name": rx.pharmacy_name,
+                "instructions_en": rx.instructions_en,
+                "erx_reference_id": rx.erx_reference_id,
+                "has_pdf": bool(rx.erx_pdf_path),
+                "reviewed_at": rx.reviewed_at.isoformat() if rx.reviewed_at else None,
+            }
+            for rx in rxs
+        ],
+    }
+
+
+@router.get("/{appointment_id}/documents/{doc_id}/file")
+def download_appointment_document(
+    appointment_id: str,
+    doc_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Allows both the patient and treating doctor (or admin) to view/download an uploaded medical document."""
+    appt = db.get(Appointment, appointment_id)
+    if not appt:
+        raise HTTPException(status_code=404, detail="Appointment not found.")
+    pat, _ = _ensure_participant(db, appt, current_user)
+    doc = db.get(PatientLabReport, doc_id)
+    if not doc or doc.patient_id != pat.id:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    full_path = (settings.UPLOAD_ROOT / doc.file_path).resolve()
+    if not full_path.exists():
+        raise HTTPException(status_code=404, detail="Document file is missing from storage.")
+
+    record_audit_event(
+        db,
+        action="CLINICAL_DOCUMENT_VIEWED",
+        resource_type="patient_lab_report",
+        resource_id=doc.id,
+        actor_user_id=current_user.id,
+        actor_role=current_user.role,
+        ip_address=request.client.host if request.client else None,
+        details={"appointment_id": appointment_id, "document_type": getattr(doc, "document_type", "Lab Report")},
+    )
+    return FileResponse(
+        path=str(full_path),
+        media_type=doc.mime_type or "application/octet-stream",
+        filename=doc.original_filename,
     )

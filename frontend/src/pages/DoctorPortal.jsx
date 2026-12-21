@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { AlertTriangle, BadgeCheck, CalendarClock, Check, ClipboardList, Clock, Download, FileSignature, Headphones, Languages, Lock, MessageSquare, Pill, Plus, Send, ShieldCheck, Sparkles, Trash2, Upload, User, Video } from 'lucide-react';
+import { AlertTriangle, BadgeCheck, CalendarClock, Check, CheckCircle2, ClipboardList, Clock, Download, Eye, FileSignature, FileText, Headphones, Languages, Lock, MessageSquare, PhoneCall, Pill, Plus, Send, ShieldCheck, Sparkles, Trash2, Upload, User, Video, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
 import { errText, fmtWhen, humanize, nameOf, pickList, saveBlob, sendFlexible } from '../lib/flex';
@@ -13,6 +13,7 @@ const TABS = [
   { id: 'queue', label: 'Daily queue and async inbox', short: 'Queue', icon: CalendarClock, heading: 'Your queue', subtitle: 'Live visits and express consults waiting for you. Open any one in the consultation room.' },
   { id: 'consult', label: 'Consultation room', short: 'Consult', icon: Video, heading: 'Consultation room', subtitle: 'Video and the patient chart on the left. AI brief, scribe, and draft prescription on the right.' },
   { id: 'licenses', label: 'State licenses and fees', short: 'Licenses', icon: BadgeCheck, heading: 'Licenses and fees', subtitle: 'Add a license for every state you treat in, with its certificate. Patients can book you in a state once it is approved.' },
+  { id: 'retell', label: 'Retell AI calls', short: 'Calls', icon: PhoneCall, heading: 'Retell AI clinic calls', subtitle: 'Patient calls handled by the Retell AI reception agent, with structured summaries and full transcripts.' },
 ];
 
 /* ------------------------------------------------------------ helpers */
@@ -162,10 +163,13 @@ const ORDER = [
 const HIDE = /brief|^id$|_id$|created|updated|appointment|token|password/i;
 
 function ChartPane({ ctx, loading, err }) {
+  const [docErr, setDocErr] = useState('');
   if (loading) return <Spinner label="Loading patient chart" />;
   const c = (ctx && (ctx.context ?? ctx.patient_context ?? ctx.chart)) || ctx || {};
+  const aid = c?.appointment?.id ?? ctx?.appointment?.id;
+  const docs = Array.isArray(c.documents) ? c.documents : Array.isArray(c.labs) ? c.labs : [];
   const flat = { ...(c.patient && typeof c.patient === 'object' ? c.patient : {}), ...c };
-  const used = new Set();
+  const used = new Set(['documents', 'labs']);
   const sections = [];
   ORDER.forEach(([re, title, tone]) => {
     Object.entries(flat).forEach(([k, v]) => {
@@ -175,12 +179,64 @@ function ChartPane({ ctx, loading, err }) {
     });
   });
   const facts = Object.entries(flat).filter(([k, v]) => !used.has(k) && !HIDE.test(k) && (typeof v === 'string' || typeof v === 'number') && String(v).length < 40 && v !== '');
+
+  const viewDoc = async (doc) => {
+    if (!aid) return;
+    setDocErr('');
+    try {
+      const blob = await apiFetch(`/appointments/${aid}/documents/${doc.id}/file`, { responseType: 'blob' });
+      const url = URL.createObjectURL(blob);
+      const w = window.open(url, '_blank', 'noopener,noreferrer');
+      if (!w) saveBlob(blob, doc.original_filename || 'patient-document.pdf');
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (e) { setDocErr(errText(e)); }
+  };
+
+  const downloadDoc = async (doc) => {
+    if (!aid) return;
+    setDocErr('');
+    try {
+      const blob = await apiFetch(`/appointments/${aid}/documents/${doc.id}/file`, { responseType: 'blob' });
+      saveBlob(blob, doc.original_filename || 'patient-document.pdf');
+    } catch (e) { setDocErr(errText(e)); }
+  };
+
   return (
     <Card>
-      <SectionHead title="Patient chart" sub="From the patient's own record." />
-      <Notice tone="error">{err}</Notice>
+      <SectionHead title="Patient chart and documents" sub="Clinical profile and uploaded medical records (Old Rx, X-Rays, Scans, Labs)." />
+      <Notice tone="error">{err || docErr}</Notice>
       {facts.length ? <div className="mb-4 flex flex-wrap gap-1.5">{facts.slice(0, 8).map(([k, v]) => <Chip key={k}>{humanize(k)}: {String(v)}</Chip>)}</div> : null}
-      {!sections.length && !err ? <p className="text-sm text-[#0C1B48]/55">No chart details on file yet.</p> : null}
+
+      {/* Patient Uploaded Documents — View & Download */}
+      <div className="mb-4 rounded-2xl border border-[#62A7EA]/40 bg-[#62A7EA]/10 p-4">
+        <p className="mb-2.5 inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-[0.14em] text-[#1E4FA8]">
+          <FileText className="h-3.5 w-3.5" /> Patient Uploaded Documents ({docs.length})
+        </p>
+        {docs.length === 0 ? (
+          <p className="text-xs text-[#0C1B48]/60">No prescriptions, X-rays, scans, or lab PDFs uploaded by this patient yet.</p>
+        ) : (
+          <div className="space-y-2">
+            {docs.map((d) => (
+              <div key={d.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white px-3 py-2.5 text-xs shadow-sm">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Chip tone="navy">{d.document_type || 'Report'}</Chip>
+                    {d.appointment_id === aid ? <Chip tone="lemon">This Visit</Chip> : null}
+                  </div>
+                  <p className="mt-1 truncate font-semibold text-[#0C1B48]">{d.title || d.original_filename}</p>
+                  <p className="truncate text-[0.7rem] text-[#0C1B48]/55">{d.original_filename}</p>
+                </div>
+                <div className="flex shrink-0 gap-1.5">
+                  <Btn size="sm" variant="ghost" onClick={() => viewDoc(d)}><Eye className="h-3.5 w-3.5" /> View</Btn>
+                  <Btn size="sm" variant="primary" onClick={() => downloadDoc(d)}><Download className="h-3.5 w-3.5" /></Btn>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {!sections.length && !err ? <p className="text-sm text-[#0C1B48]/55">No additional chart details on file yet.</p> : null}
       <div className="space-y-4">
         {sections.map((s, i) => (
           <motion.div key={s.k} initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.07, duration: 0.5, ease: EASE }} className="rounded-2xl p-4" style={{ backgroundColor: s.tone === 'coral' ? 'rgba(255,94,77,0.1)' : 'rgba(12,27,72,0.04)', border: s.tone === 'coral' ? '1px solid rgba(255,94,77,0.35)' : '1px solid rgba(12,27,72,0.08)' }}>
@@ -250,7 +306,7 @@ function BriefChat({ id, appt, ctx }) {
         </div>
       )}
       <form onSubmit={send} className="space-y-2">
-        <Textarea value={text} onChange={(e) => setText(e.target.value)} placeholder="Reply in English. The patient reads it in their language." className="min-h-[5rem]" />
+        <Textarea value={text} onChange={(e) => setText(e.target.value)} placeholder="Write a direct message to the patient..." className="min-h-[5rem]" />
         <Btn type="submit" variant="primary" size="sm" loading={busy} className="ml-auto flex"><Send className="h-4 w-4" /> Send reply</Btn>
       </form>
       <Notice tone="error">{err}</Notice>
@@ -403,6 +459,13 @@ function RxCard({ rx, apptId: aid, onChanged }) {
       onChanged();
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };
+  const delDraft = async () => {
+    setBusy(true); setErr('');
+    try {
+      await apiFetch(`/appointments/${aid}/prescriptions/${rid}`, { method: 'DELETE' });
+      onChanged();
+    } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+  };
   const pdf = async () => {
     setPdfBusy(true); setErr('');
     try { saveBlob(await apiFetch(`/appointments/${aid}/prescriptions/${rid}/pdf`, { responseType: 'blob' }), `eRx-${rid}.pdf`); } catch (e) { setErr(errText(e)); } finally { setPdfBusy(false); }
@@ -455,6 +518,7 @@ function RxCard({ rx, apptId: aid, onChanged }) {
       ) : null}
       <div className="mt-4 flex flex-wrap gap-2">
         {!signed ? <Btn variant="lemon" loading={busy} onClick={sign}><FileSignature className="h-4 w-4" /> Approve and sign eRx</Btn> : null}
+        {!signed ? <Btn variant="ghost" loading={busy} onClick={delDraft}><Trash2 className="h-4 w-4" /> Remove draft</Btn> : null}
         {signed ? <Btn variant="ghost" loading={pdfBusy} onClick={pdf}><Download className="h-4 w-4" /> Download eRx PDF</Btn> : null}
       </div>
       <div className="mt-3"><Notice tone="error">{err}</Notice></div>
@@ -466,38 +530,122 @@ function RxPanel({ id }) {
   const [list, setList] = useState(null);
   const [hint, setHint] = useState('');
   const [busy, setBusy] = useState(false);
+  const [showManual, setShowManual] = useState(false);
+  const [mBusy, setMBusy] = useState(false);
+  const [mForm, setMForm] = useState({
+    medication_name: '',
+    generic_name: '',
+    dosage: '500 mg',
+    frequency: 'Twice daily after food',
+    duration_days: 5,
+    quantity: 10,
+    refills: 0,
+    instructions_en: 'Take with a full glass of water after meals.',
+  });
   const [err, setErr] = useState('');
-  const load = useCallback(() => { apiFetch(`/appointments/${id}/prescriptions`).then((d) => setList(pickList(d, ['prescriptions']))).catch((e) => { setErr(errText(e)); setList([]); }); }, [id]);
+  const load = useCallback(() => {
+    apiFetch(`/appointments/${id}/prescriptions`)
+      .then((d) => setList(pickList(d, ['prescriptions'])))
+      .catch((e) => { setErr(errText(e)); setList([]); });
+  }, [id]);
   useEffect(() => { load(); }, [load]);
 
   const draft = async () => {
     setBusy(true); setErr('');
     try {
-      await apiFetch(`/appointments/${id}/prescriptions/draft`, { method: 'POST' });
+      await apiFetch(`/appointments/${id}/prescriptions/draft`, {
+        method: 'POST',
+        body: JSON.stringify({ doctor_hint: hint.trim() }),
+      });
       setHint('');
       load();
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };
 
+  const addManual = async (e) => {
+    e.preventDefault();
+    if (!mForm.medication_name.trim()) { setErr('Enter a medication name.'); return; }
+    setMBusy(true); setErr('');
+    try {
+      await apiFetch(`/appointments/${id}/prescriptions/manual`, {
+        method: 'POST',
+        body: JSON.stringify({
+          medication_name: mForm.medication_name.trim(),
+          generic_name: mForm.generic_name.trim() || null,
+          dosage: mForm.dosage.trim(),
+          frequency: mForm.frequency.trim(),
+          duration_days: Number(mForm.duration_days) || 5,
+          quantity: Number(mForm.quantity) || 10,
+          refills: Number(mForm.refills) || 0,
+          instructions_en: mForm.instructions_en.trim() || 'Take as directed by your physician.',
+        }),
+      });
+      setMForm({
+        medication_name: '',
+        generic_name: '',
+        dosage: '500 mg',
+        frequency: 'Twice daily after food',
+        duration_days: 5,
+        quantity: 10,
+        refills: 0,
+        instructions_en: 'Take with a full glass of water after meals.',
+      });
+      setShowManual(false);
+      load();
+    } catch (e2) { setErr(errText(e2)); } finally { setMBusy(false); }
+  };
+
   return (
     <div className="space-y-4">
-      <div className="flex items-start gap-3 rounded-2xl p-4" style={{ backgroundColor: 'rgba(242,234,30,0.28)', border: '1px solid rgba(217,208,18,0.7)' }}>
-        <Lock className="mt-0.5 h-5 w-5 shrink-0" />
-        <p className="text-sm leading-relaxed"><strong>Doctor-only.</strong> Drafts are never shown to the patient. Only a prescription you approve and sign appears in their record. Every draft is logged for audit, including Texas SB 1188.</p>
+      <div className="flex items-start gap-3 rounded-2xl border border-[#F2EA1E] bg-[#F2EA1E]/25 p-4 text-sm">
+        <Lock className="mt-0.5 h-4 w-4 shrink-0" />
+        <p><strong>Doctor-only.</strong> Drafts are never shown to the patient. Add as many medicines as needed using Gemini AI or manually — only signed prescriptions appear in the patient record.</p>
       </div>
-      <div className="space-y-2">
-        <Field label="Medication or direction for the AI (optional)"><Input value={hint} onChange={(e) => setHint(e.target.value)} placeholder="e.g. first-line antibiotic for UTI" /></Field>
+      <Field label="Medication or direction for Gemini AI (optional)">
+        <Input value={hint} onChange={(e) => setHint(e.target.value)} placeholder="e.g., first-line antibiotic for UTI, or Cetirizine 10mg for allergies" />
+      </Field>
+      <div className="flex flex-wrap gap-2">
         <Btn variant="primary" loading={busy} onClick={draft}><Sparkles className="h-4 w-4" /> Draft Rx with AI</Btn>
+        <Btn variant="ghost" onClick={() => setShowManual((v) => !v)}><Plus className="h-4 w-4" /> {showManual ? 'Close manual form' : 'Add medicine manually'}</Btn>
       </div>
+
+      <AnimatePresence>
+        {showManual && (
+          <motion.form
+            initial={{ opacity: 0, y: -10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -10 }}
+            onSubmit={addManual}
+            className="space-y-3 rounded-2xl border border-[#0C1B48]/15 bg-white p-4"
+          >
+            <p className="text-sm font-semibold">Add another medicine (manual draft)</p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Medication name"><Input value={mForm.medication_name} onChange={(e) => setMForm({ ...mForm, medication_name: e.target.value })} placeholder="e.g., Ibuprofen" required /></Field>
+              <Field label="Generic name (optional)"><Input value={mForm.generic_name} onChange={(e) => setMForm({ ...mForm, generic_name: e.target.value })} placeholder="e.g., Ibuprofen" /></Field>
+              <Field label="Dosage"><Input value={mForm.dosage} onChange={(e) => setMForm({ ...mForm, dosage: e.target.value })} required /></Field>
+              <Field label="Frequency"><Input value={mForm.frequency} onChange={(e) => setMForm({ ...mForm, frequency: e.target.value })} required /></Field>
+            </div>
+            <div className="grid grid-cols-3 gap-3">
+              <Field label="Days"><Input type="number" min="1" value={mForm.duration_days} onChange={(e) => setMForm({ ...mForm, duration_days: e.target.value })} /></Field>
+              <Field label="Qty"><Input type="number" min="1" value={mForm.quantity} onChange={(e) => setMForm({ ...mForm, quantity: e.target.value })} /></Field>
+              <Field label="Refills"><Input type="number" min="0" value={mForm.refills} onChange={(e) => setMForm({ ...mForm, refills: e.target.value })} /></Field>
+            </div>
+            <Field label="Patient instructions"><Textarea value={mForm.instructions_en} onChange={(e) => setMForm({ ...mForm, instructions_en: e.target.value })} className="min-h-[4rem]" required /></Field>
+            <div className="flex justify-end gap-2">
+              <Btn variant="ghost" size="sm" onClick={() => setShowManual(false)}>Cancel</Btn>
+              <Btn type="submit" variant="primary" size="sm" loading={mBusy}><Plus className="h-4 w-4" /> Add to visit Rx</Btn>
+            </div>
+          </motion.form>
+        )}
+      </AnimatePresence>
+
       <Notice tone="error">{err}</Notice>
-      {list == null ? <Spinner label="Loading prescriptions" /> : null}
-      {list && !list.length ? <Empty icon={Pill} title="No prescriptions yet" body="Draft one above. It stays private until you sign." /> : null}
-      <div className="space-y-3">{(list || []).map((r, i) => <RxCard key={rxIdOf(r) ?? i} rx={r} apptId={id} onChanged={load} />)}</div>
+      {list == null ? <Spinner label="Checking prescriptions" /> : !list.length ? <Empty icon={Pill} title="No prescriptions yet" body="Generate an AI draft or add medicines manually, then review and sign." /> : (
+        <div className="space-y-4">{list.map((r, i) => <RxCard key={rxIdOf(r) ?? i} rx={r} apptId={id} onChanged={load} />)}</div>
+      )}
     </div>
   );
 }
-
-/* ----------------------------------------------------------------- ROOM */
 
 function Room({ appt }) {
   const id = apptId(appt);
@@ -756,29 +904,183 @@ function LicensesTab() {
   );
 }
 
+/* ---------------------------------------------------- RETELL AI CALLS */
+
+function RetellCallsTab({ calls, err, onReload }) {
+  const [selected, setSelected] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [actErr, setActErr] = useState('');
+
+  const markReviewed = async (id) => {
+    setBusy(true); setActErr('');
+    try {
+      const updated = await apiFetch(`/retell/calls/${id}/review`, { method: 'PUT' });
+      setSelected(updated);
+      if (onReload) onReload();
+    } catch (e) { setActErr(errText(e)); } finally { setBusy(false); }
+  };
+
+  return (
+    <div className="space-y-6">
+      <Notice tone="error">{err || actErr}</Notice>
+      <Card>
+        <SectionHead
+          title="Retell AI clinic reception calls"
+          sub="When patients call the clinic through Retell AI, the call summary, booking intent, and transcript appear here for clinical review."
+          right={<Btn size="sm" variant="ghost" onClick={onReload}>Refresh calls</Btn>}
+        />
+        {calls === null ? (
+          <Spinner label="Loading Retell AI call logs" />
+        ) : calls.length === 0 ? (
+          <Empty icon={PhoneCall} title="No Retell AI calls logged yet" body="Patient clinic calls placed through Retell AI will automatically appear in this table." />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[760px] border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-[#0C1B48]/12 text-[0.72rem] font-semibold uppercase tracking-[0.12em] text-[#0C1B48]/55">
+                  <th className="py-3 pr-3">S.No</th>
+                  <th className="py-3 pr-4">Date and time</th>
+                  <th className="py-3 pr-4">Patient / Caller</th>
+                  <th className="py-3 pr-4">State</th>
+                  <th className="py-3 pr-4">Requested Care</th>
+                  <th className="py-3 pr-4">Duration</th>
+                  <th className="py-3 pr-4">Review</th>
+                  <th className="py-3 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#0C1B48]/8">
+                {calls.map((c, idx) => (
+                  <tr key={c.id} className="transition-colors hover:bg-[#EEF4FC]/70">
+                    <td className="py-3.5 pr-3 font-semibold text-[#0C1B48]/55">{idx + 1}</td>
+                    <td className="py-3.5 pr-4 text-xs font-medium">{fmtWhen(c.created_at)}</td>
+                    <td className="py-3.5 pr-4">
+                      <p className="font-semibold">{c.caller_name}</p>
+                      <p className="text-xs text-[#0C1B48]/55">{c.caller_phone || 'Web call'}</p>
+                    </td>
+                    <td className="py-3.5 pr-4"><Chip tone="navy">{c.patient_state || 'US'}</Chip></td>
+                    <td className="py-3.5 pr-4">
+                      <p className="font-medium">{c.requested_condition || 'Clinic inquiry'}</p>
+                      <p className="text-xs text-[#0C1B48]/55">{c.requested_specialty || ''}</p>
+                    </td>
+                    <td className="py-3.5 pr-4 text-xs">{c.duration_seconds}s</td>
+                    <td className="py-3.5 pr-4">
+                      <Chip tone={c.reviewed_by_doctor ? 'glacier' : 'lemon'}>
+                        {c.reviewed_by_doctor ? 'Reviewed' : 'New Call'}
+                      </Chip>
+                    </td>
+                    <td className="py-3.5 text-right">
+                      <Btn size="sm" variant="primary" onClick={() => setSelected(c)}>
+                        <Eye className="h-3.5 w-3.5" /> View Call
+                      </Btn>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <AnimatePresence>
+        {selected && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-[#060D2A]/70 p-4 backdrop-blur-sm"
+            onClick={(e) => { if (e.target === e.currentTarget) setSelected(null); }}
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 20, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 10, scale: 0.98 }}
+              className="relative flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-[2rem] border border-[#0C1B48]/15 bg-[#EEF4FC] text-[#0C1B48] shadow-2xl"
+            >
+              <div className="flex items-start justify-between gap-4 border-b border-[#0C1B48]/10 bg-white px-6 py-5">
+                <div>
+                  <h2 className="text-2xl font-light" style={{ fontFamily: SERIF }}>Retell AI Call — {selected.caller_name}</h2>
+                  <p className="mt-1 text-xs text-[#0C1B48]/60">{fmtWhen(selected.created_at)} &middot; Call ID: {selected.retell_call_id}</p>
+                </div>
+                <button type="button" onClick={() => setSelected(null)} className="grid h-9 w-9 place-items-center rounded-full border border-[#0C1B48]/15 bg-[#EEF4FC]">
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="space-y-4 overflow-y-auto p-6">
+                <div className="flex flex-wrap gap-2">
+                  <Chip tone="navy">State: {selected.patient_state || 'US'}</Chip>
+                  <Chip tone="glacier">{selected.requested_condition || 'General'}</Chip>
+                  {selected.preferred_time_note ? <Chip tone="lemon">Prefers: {selected.preferred_time_note}</Chip> : null}
+                </div>
+                <Card>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-[#1E4FA8]">Retell AI Call Summary</p>
+                  <p className="mt-2 text-sm leading-relaxed">{selected.call_summary}</p>
+                </Card>
+                <Card>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-[#0C1B48]/55">Full Call Transcript</p>
+                  <pre className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[#0C1B48]/85">{selected.transcript || 'No transcript recorded.'}</pre>
+                </Card>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <Chip tone={selected.reviewed_by_doctor ? 'glacier' : 'lemon'}>
+                    {selected.reviewed_by_doctor ? 'Reviewed by clinician' : 'Awaiting doctor review'}
+                  </Chip>
+                  {!selected.reviewed_by_doctor ? (
+                    <Btn variant="primary" loading={busy} onClick={() => markReviewed(selected.id)}>
+                      <CheckCircle2 className="h-4 w-4" /> Mark as Reviewed
+                    </Btn>
+                  ) : (
+                    <Btn variant="ghost" onClick={() => setSelected(null)}>Close</Btn>
+                  )}
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
 /* ----------------------------------------------------------------- PAGE */
 
 export default function DoctorPortal() {
   const [tab, setTab] = useState('queue');
   const [appts, setAppts] = useState(null);
+  const [calls, setCalls] = useState(null);
+  const [callsErr, setCallsErr] = useState('');
   const [err, setErr] = useState('');
   const [profile, setProfile] = useState(null);
   const [selected, setSelected] = useState(null);
   const t = TABS.find((x) => x.id === tab) || TABS[0];
 
+  const loadCalls = useCallback(() => {
+    apiFetch('/retell/calls')
+      .then((d) => setCalls(pickList(d, ['calls'])))
+      .catch((e) => { setCallsErr(errText(e)); setCalls([]); });
+  }, []);
+
   useEffect(() => { document.title = 'Doctor workspace | US Telemedicine'; }, []);
   useEffect(() => {
     apiFetch('/appointments').then((d) => setAppts(pickList(d, ['appointments']))).catch((e) => { setErr(errText(e)); setAppts([]); });
     apiFetch('/doctors/me').then((d) => setProfile((d && (d.doctor || d.profile)) || d || {})).catch(() => setProfile({}));
-  }, []);
+    loadCalls();
+  }, [loadCalls]);
 
-  const tabs = useMemo(() => TABS.map((x) => (x.id === 'queue' && appts ? { ...x, badge: appts.filter((a) => !isDone(a)).length || undefined } : x)), [appts]);
+  const tabs = useMemo(
+    () =>
+      TABS.map((x) => {
+        if (x.id === 'queue' && appts) return { ...x, badge: appts.filter((a) => !isDone(a)).length || undefined };
+        if (x.id === 'retell' && calls) return { ...x, badge: calls.filter((c) => !c.reviewed_by_doctor).length || undefined };
+        return x;
+      }),
+    [appts, calls]
+  );
 
   return (
     <PortalShell role="doctor" tabs={tabs} active={tab} onChange={setTab} title={t.heading} subtitle={t.subtitle}>
       {tab === 'queue' && <QueueTab appts={appts} err={err} profile={profile} onOpen={(id) => { setSelected(String(id)); setTab('consult'); }} />}
       {tab === 'consult' && <ConsultTab appts={appts} selected={selected} setSelected={setSelected} />}
       {tab === 'licenses' && <LicensesTab />}
+      {tab === 'retell' && <RetellCallsTab calls={calls} err={callsErr} onReload={loadCalls} />}
     </PortalShell>
   );
 }
