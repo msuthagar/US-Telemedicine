@@ -13,7 +13,7 @@ from app.core.config import (
 )
 from app.core.database import Base, SessionLocal, check_db_connection, check_redis_connection, engine
 from app.core.seed import ensure_v2_demo_data, seed_demo_data
-from app.routers import admin, appointments, auth, doctors, patients, retell
+from app.routers import admin, appointments, auth, doctors, patients, retell, tickets
 from app.services.noshow_service import sweep_expired_waiting_room_appointments
 
 scheduler = BackgroundScheduler()
@@ -34,15 +34,17 @@ async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
     # Safe additive migration for existing local Postgres/SQLite tables
     with engine.begin() as conn:
-        try:
-            conn.execute(
-                text(
-                    "ALTER TABLE patient_lab_reports "
-                    "ADD COLUMN IF NOT EXISTS document_type VARCHAR(48) NOT NULL DEFAULT 'Lab Report'"
-                )
-            )
-        except Exception:
-            pass
+        for stmt in (
+            "ALTER TABLE patient_lab_reports ADD COLUMN IF NOT EXISTS document_type VARCHAR(48) NOT NULL DEFAULT 'Lab Report'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE",
+            "ALTER TABLE retell_call_logs ADD COLUMN IF NOT EXISTS cost_usd NUMERIC(10, 4) NOT NULL DEFAULT 0.0000",
+            "UPDATE patient_profiles SET preferred_language = 'English' WHERE preferred_language IS DISTINCT FROM 'English'",
+            "UPDATE appointments SET preferred_language = 'English' WHERE preferred_language IS DISTINCT FROM 'English'",
+        ):
+            try:
+                conn.execute(text(stmt))
+            except Exception:
+                pass
 
     db = SessionLocal()
     try:
@@ -97,6 +99,7 @@ app.include_router(patients.router, prefix=settings.API_V1_PREFIX)
 app.include_router(appointments.router, prefix=settings.API_V1_PREFIX)
 app.include_router(admin.router, prefix=settings.API_V1_PREFIX)
 app.include_router(retell.router, prefix=settings.API_V1_PREFIX)
+app.include_router(tickets.router, prefix=settings.API_V1_PREFIX)
 
 
 @app.get("/health")

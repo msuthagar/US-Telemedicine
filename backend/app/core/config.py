@@ -38,13 +38,7 @@ ALLOWED_NON_CONTROLLED_CONDITIONS: list[str] = [
     "Pink Eye & Minor Ear Care",
 ]
 
-SUPPORTED_LANGUAGES: list[str] = [
-    "English",
-    "Spanish",
-    "Mandarin",
-    "Tagalog",
-    "Vietnamese",
-]
+SUPPORTED_LANGUAGES: list[str] = ["English"]
 
 
 class Settings(BaseSettings):
@@ -83,6 +77,13 @@ class Settings(BaseSettings):
     RETELL_AGENT_ID: str = ""
     RETELL_FROM_NUMBER: str = ""
     RETELL_WEBHOOK_SECRET: str = ""
+
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USER: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM_EMAIL: str = "no-reply@ustelemed.com"
+    SMTP_USE_TLS: bool = True
 
     UPLOAD_ROOT: Path = BACKEND_ROOT / "uploads"
     MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024  # 10 MB

@@ -206,6 +206,51 @@ class RetellCallLog(Base):
     transcript: Mapped[str] = mapped_column(Text, default="", nullable=False)
     extracted_data: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     duration_seconds: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(10, 4), default=Decimal("0.0000"), nullable=False)
     reviewed_by_doctor: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class EmailOtpCode(Base):
+    __tablename__ = "email_otp_codes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    email: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    otp_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    purpose: Mapped[str] = mapped_column(String(32), default="registration", nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class SupportTicket(Base):
+    __tablename__ = "support_tickets"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    ticket_number: Mapped[str] = mapped_column(String(24), unique=True, nullable=False, index=True)
+    raised_by_user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    raised_by_role: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    raised_by_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    raised_by_email: Mapped[str] = mapped_column(String(255), nullable=False)
+    subject: Mapped[str] = mapped_column(String(180), nullable=False)
+    category: Mapped[str] = mapped_column(String(64), default="Platform Bug", nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    attachment_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    attachment_original_name: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    attachment_mime_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="open", nullable=False, index=True)
+    admin_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resolved_by_admin_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class RoleAccessPolicy(Base):
+    __tablename__ = "role_access_policies"
+
+    role_name: Mapped[str] = mapped_column(String(24), primary_key=True)
+    allowed_modules: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    patient_phi_access: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    scope_note: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)

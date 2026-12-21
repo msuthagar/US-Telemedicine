@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { AlertTriangle, BadgeCheck, CalendarClock, Check, CheckCircle2, ClipboardList, Clock, Download, Eye, FileSignature, FileText, Headphones, Languages, Lock, MessageSquare, PhoneCall, Pill, Plus, Send, ShieldCheck, Sparkles, Trash2, Upload, User, Video, X } from 'lucide-react';
+import { AlertTriangle, BadgeCheck, CalendarClock, Check, CheckCircle2, ClipboardList, Clock, Download, Eye, FileSignature, FileText, Headphones, Languages, Lock, MessageSquare, PhoneCall, Pill, Plus, Send, ShieldCheck, Sparkles, Trash2, Upload, User, Video, LifeBuoy, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
 import { errText, fmtWhen, humanize, nameOf, pickList, saveBlob, sendFlexible } from '../lib/flex';
@@ -10,10 +10,11 @@ import { Btn, C, Card, Chip, Empty, Field, Input, Notice, Pretty, Reveal, Sectio
 import { EASE } from '../lib/fx';
 
 const TABS = [
-  { id: 'queue', label: 'Daily queue and async inbox', short: 'Queue', icon: CalendarClock, heading: 'Your queue', subtitle: 'Live visits and express consults waiting for you. Open any one in the consultation room.' },
-  { id: 'consult', label: 'Consultation room', short: 'Consult', icon: Video, heading: 'Consultation room', subtitle: 'Video and the patient chart on the left. AI brief, scribe, and draft prescription on the right.' },
+  { id: 'queue', label: 'Daily queue and async inbox', short: 'Queue', icon: CalendarClock, heading: 'Your queue', subtitle: 'Live visits and express consults waiting for you. Open any one in Appointments.' },
+  { id: 'consult', label: 'Appointments', short: 'Appointments', icon: Video, heading: 'Appointments', subtitle: 'Patient chart and uploaded documents on the left. Chat, AI scribe, and prescriptions on the right.' },
   { id: 'licenses', label: 'State licenses and fees', short: 'Licenses', icon: BadgeCheck, heading: 'Licenses and fees', subtitle: 'Add a license for every state you treat in, with its certificate. Patients can book you in a state once it is approved.' },
-  { id: 'retell', label: 'Retell AI calls', short: 'Calls', icon: PhoneCall, heading: 'Retell AI clinic calls', subtitle: 'Patient calls handled by the Retell AI reception agent, with structured summaries and full transcripts.' },
+  { id: 'retell', label: 'Voice reception calls', short: 'Calls', icon: PhoneCall, heading: 'Voice reception calls', subtitle: 'Patient calls handled by Clara (clinic voice reception), including auto-booked appointments and full transcripts.' },
+  { id: 'tickets', label: 'Raise a ticket', short: 'Support', icon: LifeBuoy, heading: 'Support tickets', subtitle: 'Report any bug, booking issue, or technical question directly to the System Administrator.' },
 ];
 
 /* ------------------------------------------------------------ helpers */
@@ -281,8 +282,8 @@ function BriefChat({ id, appt, ctx }) {
   return (
     <div className="space-y-4">
       <div className="rounded-2xl p-4" style={{ backgroundColor: C.navy, color: C.frost }}>
-        <p className="mb-2 inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.14em]" style={{ color: C.glacier }}><Sparkles className="h-3.5 w-3.5" /> English pre-visit brief</p>
-        {brief ? <div className="text-sm leading-relaxed"><Pretty value={brief} /></div> : <p className="text-sm" style={{ color: 'rgba(238,244,252,0.65)' }}>{appt && appt.chief_complaint ? `Chief complaint: ${appt.chief_complaint}` : 'The AI brief appears here once the patient has written in.'}</p>}
+        <p className="mb-2 inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.14em]" style={{ color: C.glacier }}><ClipboardList className="h-3.5 w-3.5" /> Patient chief complaint</p>
+        {brief ? <div className="text-sm leading-relaxed"><Pretty value={brief} /></div> : <p className="text-sm" style={{ color: 'rgba(238,244,252,0.65)' }}>{appt && appt.chief_complaint ? `Chief complaint: ${appt.chief_complaint}` : 'No complaint details entered yet.'}</p>}
       </div>
 
       {msgs == null ? <Spinner label="Opening chat" /> : (
@@ -290,7 +291,7 @@ function BriefChat({ id, appt, ctx }) {
           {!msgs.length ? <p className="py-4 text-center text-sm text-[#0C1B48]/55">No messages yet.</p> : null}
           {msgs.map((m, i) => {
             const mine = m.sender_role === 'doctor' || m.role === 'doctor' || m.from === 'doctor' || (m.sender_id != null && user && m.sender_id === user.id);
-            const body = m.body ?? m.content ?? m.message ?? m.text;
+            const body = m.original_text ?? m.body ?? m.content ?? m.message ?? m.text;
             const en = m.english_brief ?? m.body_english ?? m.translated_body ?? m.translation;
             return (
               <motion.div key={m.id ?? i} initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.4, ease: EASE }} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
@@ -680,7 +681,7 @@ function Room({ appt }) {
             </div>
             <Chip tone={statusTone(appt.status)}>{humanize(appt.status || 'scheduled')}</Chip>
           </div>
-          <Seg id="room" value={sec} onChange={setSec} options={[{ value: 'brief', label: 'Brief and chat' }, { value: 'scribe', label: 'AI scribe' }, { value: 'rx', label: 'Draft Rx' }]} className="mb-5" />
+          <Seg id="room" value={sec} onChange={setSec} options={[{ value: 'brief', label: 'Complaint and chat' }, { value: 'scribe', label: 'AI scribe' }, { value: 'rx', label: 'Prescriptions (Rx)' }]} className="mb-5" />
           <AnimatePresence mode="wait">
             <motion.div key={sec} initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.35, ease: EASE }}>
               {sec === 'brief' ? <BriefChat id={id} appt={appt} ctx={ctx} /> : null}
@@ -703,12 +704,12 @@ function ConsultTab({ appts, selected, setSelected }) {
       <Card>
         <Field label="Visit">
           <Select value={selected || ''} onChange={(e) => setSelected(e.target.value || null)}>
-            <option value="">Choose a visit to open</option>
+            <option value="">Choose an appointment to open</option>
             {sorted.map((a) => <option key={apptId(a)} value={apptId(a)}>{patientName(a)} - {apptWhen(a) ? fmtWhen(apptWhen(a)) : 'Async express'} ({humanize(a.status || 'scheduled')})</option>)}
           </Select>
         </Field>
       </Card>
-      {!appt ? <Empty icon={Video} title="No visit open" body="Choose a visit above, or open one from your queue." /> : <Room key={apptId(appt)} appt={appt} />}
+      {!appt ? <Empty icon={Video} title="No appointment selected" body="Choose an appointment above, or open one from your queue." /> : <Room key={apptId(appt)} appt={appt} />}
     </div>
   );
 }
@@ -925,7 +926,7 @@ function RetellCallsTab({ calls, err, onReload }) {
       <Notice tone="error">{err || actErr}</Notice>
       <Card>
         <SectionHead
-          title="Retell AI clinic reception calls"
+          title="Clinic voice reception calls"
           sub="When patients call the clinic through Retell AI, the call summary, booking intent, and transcript appear here for clinical review."
           right={<Btn size="sm" variant="ghost" onClick={onReload}>Refresh calls</Btn>}
         />
@@ -987,7 +988,7 @@ function RetellCallsTab({ calls, err, onReload }) {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[100] flex items-center justify-center bg-[#060D2A]/70 p-4 backdrop-blur-sm"
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-[#060D2A]/70 p-4 "
             onClick={(e) => { if (e.target === e.currentTarget) setSelected(null); }}
           >
             <motion.div
@@ -1012,7 +1013,7 @@ function RetellCallsTab({ calls, err, onReload }) {
                   {selected.preferred_time_note ? <Chip tone="lemon">Prefers: {selected.preferred_time_note}</Chip> : null}
                 </div>
                 <Card>
-                  <p className="text-xs font-semibold uppercase tracking-wider text-[#1E4FA8]">Retell AI Call Summary</p>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-[#1E4FA8]">Voice Call Summary</p>
                   <p className="mt-2 text-sm leading-relaxed">{selected.call_summary}</p>
                 </Card>
                 <Card>
@@ -1036,6 +1037,102 @@ function RetellCallsTab({ calls, err, onReload }) {
           </motion.div>
         )}
       </AnimatePresence>
+    </div>
+  );
+}
+
+/* ----------------------------------------------------- SUPPORT TICKETS */
+
+function DoctorTicketsTab() {
+  const [list, setList] = useState(null);
+  const [subject, setSubject] = useState('');
+  const [category, setCategory] = useState('Booking / Scheduling');
+  const [description, setDescription] = useState('');
+  const [file, setFile] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const fRef = React.useRef(null);
+
+  const load = useCallback(() => {
+    apiFetch('/tickets/mine')
+      .then((d) => setList(d.tickets || []))
+      .catch((e) => { setErr(errText(e)); setList([]); });
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!subject.trim() || !description.trim()) { setErr('Enter an issue title and description.'); return; }
+    setBusy(true); setErr(''); setMsg('');
+    try {
+      const fd = new FormData();
+      fd.append('subject', subject.trim());
+      fd.append('category', category);
+      fd.append('description', description.trim());
+      if (file) fd.append('file', file);
+      await apiFetch('/tickets', { method: 'POST', body: fd });
+      setSubject(''); setDescription(''); setFile(null);
+      if (fRef.current) fRef.current.value = '';
+      setMsg('Ticket sent to System Admin.');
+      load();
+    } catch (e2) { setErr(errText(e2)); } finally { setBusy(false); }
+  };
+
+  return (
+    <div className="space-y-6">
+      <Card>
+        <SectionHead title="Raise a ticket to System Admin" sub="Attach a screenshot or PDF of the error if helpful." />
+        <form onSubmit={submit} className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Issue title"><Input value={subject} onChange={(e) => setSubject(e.target.value)} required placeholder="e.g., Patient booking not showing in queue" /></Field>
+            <Field label="Category">
+              <Select value={category} onChange={(e) => setCategory(e.target.value)}>
+                <option>Booking / Scheduling</option>
+                <option>Video / Chat</option>
+                <option>Prescriptions (Rx)</option>
+                <option>Platform Bug</option>
+                <option>Account / License</option>
+              </Select>
+            </Field>
+          </div>
+          <Field label="Describe the issue">
+            <Textarea value={description} onChange={(e) => setDescription(e.target.value)} required placeholder="Explain what happened and what you expected to see..." />
+          </Field>
+          <input ref={fRef} type="file" accept=".pdf,image/*" className="hidden" onChange={(e) => setFile(e.target.files?.[0] || null)} />
+          <div className="flex flex-wrap items-center gap-3">
+            <Btn size="sm" variant="ghost" onClick={() => fRef.current?.click()}><Upload className="h-4 w-4" /> {file ? file.name.slice(0, 26) : 'Attach screenshot or PDF'}</Btn>
+            <Btn type="submit" variant="primary" loading={busy}><Send className="h-4 w-4" /> Submit ticket</Btn>
+          </div>
+          <Notice tone="ok">{msg}</Notice>
+          <Notice tone="error">{err}</Notice>
+        </form>
+      </Card>
+
+      <Card>
+        <SectionHead title="My raised tickets" sub="Admin responses and resolution status appear below." />
+        {list == null ? <Spinner label="Loading your tickets" /> : list.length === 0 ? (
+          <Empty icon={LifeBuoy} title="No tickets submitted" body="If you run into any issue, raise a ticket above." />
+        ) : (
+          <div className="space-y-3">
+            {list.map((t) => (
+              <div key={t.id} className="rounded-2xl border border-[#0C1B48]/10 bg-[#EEF4FC]/60 p-4 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-semibold">{t.ticket_number} &middot; {t.subject}</p>
+                  <Chip tone={t.status === 'resolved' ? 'glacier' : 'lemon'}>{humanize(t.status)}</Chip>
+                </div>
+                <p className="mt-1.5 text-[#0C1B48]/75">{t.description}</p>
+                {t.admin_response ? (
+                  <div className="mt-3 rounded-xl bg-white p-3 text-xs">
+                    <p className="font-semibold text-[#1E4FA8]">System Admin response:</p>
+                    <p className="mt-1">{t.admin_response}</p>
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
     </div>
   );
 }
@@ -1081,6 +1178,7 @@ export default function DoctorPortal() {
       {tab === 'consult' && <ConsultTab appts={appts} selected={selected} setSelected={setSelected} />}
       {tab === 'licenses' && <LicensesTab />}
       {tab === 'retell' && <RetellCallsTab calls={calls} err={callsErr} onReload={loadCalls} />}
+      {tab === 'tickets' && <DoctorTicketsTab />}
     </PortalShell>
   );
 }

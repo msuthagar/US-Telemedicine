@@ -6,6 +6,7 @@ import {
   PhoneOff, Pill, Plus, Send, ShieldCheck, Stethoscope, Upload, User, Video, Volume2, VolumeX, X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { RetellWebClient } from 'retell-client-js-sdk';
 import { apiFetch, ApiError } from '../lib/api';
 import { errText, fmtWhen, humanize, nameOf, pickList, saveBlob } from '../lib/flex';
 import PortalShell from '../components/PortalShell';
@@ -21,7 +22,7 @@ const TABS = [
     short: 'Book',
     icon: Stethoscope,
     heading: 'Find a licensed doctor',
-    subtitle: 'Filter verified US doctors by your state, specialty, and language, then book directly from the table or call our Retell AI clinic line.',
+    subtitle: 'Filter verified US doctors by your state and specialty, then book directly from the table or call our clinic reception line.',
   },
   {
     id: 'visits',
@@ -90,7 +91,7 @@ function Modal({ open, onClose, title, subtitle, maxWidth = 'max-w-3xl', childre
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          className="fixed inset-0 z-[100] flex items-center justify-center bg-[#060D2A]/70 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-[#060D2A]/70 p-4 "
           onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
         >
           <motion.div
@@ -124,31 +125,37 @@ function Modal({ open, onClose, title, subtitle, maxWidth = 'max-w-3xl', childre
 
 /* ------------------------------------------- RETELL AI CLINIC CALL */
 
-function RetellCallModal({ open, onClose, defaultState }) {
+function RetellCallModal({ open, onClose, defaultState, tz = 'America/Chicago', onBooked }) {
   const { meta, setRedFlagAlert } = useAuth();
   const [phase, setPhase] = useState('idle'); // idle | calling | ended
   const [logId, setLogId] = useState(null);
-  const [mode, setMode] = useState('interactive_demo');
+  const [callMode, setCallMode] = useState('voice_reception'); // live | voice_reception
   const [seconds, setSeconds] = useState(0);
   const [muted, setMuted] = useState(false);
   const [listening, setListening] = useState(false);
   const [speaking, setSpeaking] = useState(false);
+  const [thinking, setThinking] = useState(false);
   const [liveCaption, setLiveCaption] = useState('');
   const [micSupported, setMicSupported] = useState(true);
   const [stateCode, setStateCode] = useState(defaultState || 'TX');
-  const [condition, setCondition] = useState(meta.allowed_conditions[0] || 'Cold & Flu');
-  const [specialty, setSpecialty] = useState('Family Medicine & Urgent Care');
-  const [preferredTime, setPreferredTime] = useState('Today afternoon');
-  const [notes, setNotes] = useState('');
   const [transcript, setTranscript] = useState([]);
+  const [bookedAppt, setBookedAppt] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+
+  const retellClientRef = useRef(null);
   const recogRef = useRef(null);
   const mutedRef = useRef(false);
   const phaseRef = useRef('idle');
+  const logIdRef = useRef(null);
+  const transcriptRef = useRef([]);
+  const secondsRef = useRef(0);
 
   useEffect(() => { mutedRef.current = muted; }, [muted]);
   useEffect(() => { phaseRef.current = phase; }, [phase]);
+  useEffect(() => { logIdRef.current = logId; }, [logId]);
+  useEffect(() => { transcriptRef.current = transcript; }, [transcript]);
+  useEffect(() => { secondsRef.current = seconds; }, [seconds]);
   useEffect(() => { if (defaultState) setStateCode(defaultState); }, [defaultState]);
 
   useEffect(() => {
@@ -158,6 +165,10 @@ function RetellCallModal({ open, onClose, defaultState }) {
   }, [phase]);
 
   const stopAudioAndMic = useCallback(() => {
+    if (retellClientRef.current) {
+      try { retellClientRef.current.stopCall(); } catch {}
+      retellClientRef.current = null;
+    }
     if (recogRef.current) {
       try { recogRef.current.onend = null; recogRef.current.stop(); } catch {}
       recogRef.current = null;
@@ -168,6 +179,33 @@ function RetellCallModal({ open, onClose, defaultState }) {
       try { window.speechSynthesis.cancel(); } catch {}
     }
   }, []);
+
+  const finalizeCallOnBackend = useCallback(async () => {
+    if (!logIdRef.current) { setPhase('ended'); return; }
+    setBusy(true);
+    try {
+      const fullTranscript = transcriptRef.current.map((m) => `${m.speaker}: ${m.text}`).join(String.fromCharCode(10));
+      const res = await apiFetch(`/retell/calls/${logIdRef.current}/complete`, {
+        method: 'POST',
+        body: JSON.stringify({
+          patient_state: stateCode,
+          transcript: fullTranscript,
+          duration_seconds: Math.max(secondsRef.current, 5),
+        }),
+      });
+      if (res?.booked_appointment) {
+        setBookedAppt(res.booked_appointment);
+      }
+      setPhase('ended');
+    } catch (e) {
+      setErr(errText(e));
+      setPhase('ended');
+    } finally {
+      setBusy(false);
+    }
+  }, [stateCode]);
+
+  const speakOutRef = useRef(null);
 
   const startMicListener = useCallback(() => {
     if (typeof window === 'undefined' || mutedRef.current || phaseRef.current !== 'calling') return;
@@ -183,7 +221,7 @@ function RetellCallModal({ open, onClose, defaultState }) {
       r.continuous = false;
       r.interimResults = true;
       r.onstart = () => setListening(true);
-      r.onresult = (ev) => {
+      r.onresult = async (ev) => {
         let interim = '';
         let finalText = '';
         for (let i = ev.resultIndex; i < ev.results.length; i++) {
@@ -192,18 +230,38 @@ function RetellCallModal({ open, onClose, defaultState }) {
           else interim += piece;
         }
         if (interim) setLiveCaption(interim);
-        if (finalText.trim()) {
+        if (finalText.trim() && logIdRef.current) {
           const spoken = finalText.trim();
           setLiveCaption('');
           setListening(false);
-          const reply = `Thank you. I heard "${spoken}" and logged your request for ${condition} in ${stateCode}. Anything else, or press End Call to send this to the doctor.`;
-          setTranscript((prev) => [
-            ...prev,
-            { speaker: 'Patient', text: spoken },
-            { speaker: 'Retell AI Voice Agent', text: reply },
-          ]);
-          setNotes((n) => (n ? `${n} ${spoken}` : spoken));
-          speakOut(reply);
+          setThinking(true);
+          setErr('');
+          const nextHist = [...transcriptRef.current, { speaker: 'Patient', text: spoken }];
+          setTranscript(nextHist);
+          try {
+            const turn = await apiFetch(`/retell/calls/${logIdRef.current}/turn`, {
+              method: 'POST',
+              body: JSON.stringify({
+                spoken_text: spoken,
+                patient_state: stateCode,
+                patient_timezone: tz,
+                history: nextHist,
+              }),
+            });
+            const replyText = turn.reply || 'Thank you, I have noted that.';
+            setTranscript((prev) => [...prev, { speaker: 'Clara (Clinic Reception)', text: replyText }]);
+            if (turn.booked && turn.appointment) {
+              setBookedAppt(turn.appointment);
+            }
+            if (speakOutRef.current) speakOutRef.current(replyText);
+          } catch (e2) {
+            if (e2 instanceof ApiError && e2.detail && e2.detail.red_flag) {
+              setRedFlagAlert(e2.detail.red_flag);
+            }
+            setErr(errText(e2));
+          } finally {
+            setThinking(false);
+          }
         }
       };
       r.onerror = () => { setListening(false); };
@@ -212,7 +270,7 @@ function RetellCallModal({ open, onClose, defaultState }) {
         if (phaseRef.current === 'calling' && !mutedRef.current && !window.speechSynthesis?.speaking) {
           setTimeout(() => {
             if (phaseRef.current === 'calling' && !mutedRef.current) startMicListener();
-          }, 500);
+          }, 600);
         }
       };
       recogRef.current = r;
@@ -220,7 +278,7 @@ function RetellCallModal({ open, onClose, defaultState }) {
     } catch {
       setListening(false);
     }
-  }, [condition, stateCode]);
+  }, [stateCode, tz, setRedFlagAlert]);
 
   const speakOut = useCallback((txt) => {
     if (typeof window === 'undefined' || !window.speechSynthesis) {
@@ -249,20 +307,72 @@ function RetellCallModal({ open, onClose, defaultState }) {
     }
   }, [startMicListener]);
 
+  useEffect(() => { speakOutRef.current = speakOut; }, [speakOut]);
+
   const startCall = async () => {
-    setBusy(true); setErr(''); setSeconds(0); setMuted(false); setLiveCaption('');
+    setBusy(true); setErr(''); setSeconds(0); setMuted(false); setLiveCaption(''); setBookedAppt(null);
     try {
       const res = await apiFetch('/retell/web-call', {
         method: 'POST',
-        body: JSON.stringify({ state_code: stateCode, requested_specialty: specialty }),
+        body: JSON.stringify({ state_code: stateCode, requested_specialty: 'General Telehealth' }),
       });
       setLogId(res.log_id);
-      setMode(res.mode || 'interactive_demo');
-      setTranscript([{ speaker: 'Retell AI Voice Agent', text: res.greeting }]);
-      setPhase('calling');
-      phaseRef.current = 'calling';
-      speakOut(res.greeting);
+      logIdRef.current = res.log_id;
+      const first = [{ speaker: 'Clara (Clinic Reception)', text: res.greeting }];
+      setTranscript(first);
+      transcriptRef.current = first;
+
+      if (res.mode === 'live' && res.access_token) {
+        setCallMode('live');
+        const client = new RetellWebClient();
+        retellClientRef.current = client;
+
+        client.on('call_started', () => {
+          setListening(true);
+        });
+        client.on('agent_start_talking', () => {
+          setSpeaking(true);
+          setListening(false);
+        });
+        client.on('agent_stop_talking', () => {
+          setSpeaking(false);
+          setListening(true);
+        });
+        client.on('update', (upd) => {
+          if (Array.isArray(upd?.transcript) && upd.transcript.length) {
+            const mapped = upd.transcript.map((item) => ({
+              speaker: item.role === 'agent' ? 'Clara (Clinic Reception)' : 'Patient',
+              text: item.content,
+            }));
+            setTranscript(mapped);
+            transcriptRef.current = mapped;
+            const last = mapped[mapped.length - 1];
+            if (last?.text) setLiveCaption(last.role === 'user' ? last.text : '');
+          }
+        });
+        client.on('call_ended', () => {
+          if (phaseRef.current === 'calling') {
+            retellClientRef.current = null;
+            finalizeCallOnBackend();
+          }
+        });
+        client.on('error', (e) => {
+          setErr(typeof e === 'string' ? e : 'Voice connection interrupted.');
+          stopAudioAndMic();
+        });
+
+        setPhase('calling');
+        phaseRef.current = 'calling';
+        await client.startCall({ accessToken: res.access_token });
+      } else {
+        setCallMode('voice_reception');
+        setPhase('calling');
+        phaseRef.current = 'calling';
+        speakOut(res.greeting);
+      }
     } catch (e) {
+      stopAudioAndMic();
+      setPhase('idle');
       setErr(errText(e));
     } finally {
       setBusy(false);
@@ -273,6 +383,13 @@ function RetellCallModal({ open, onClose, defaultState }) {
     const next = !muted;
     setMuted(next);
     mutedRef.current = next;
+    if (callMode === 'live' && retellClientRef.current) {
+      try {
+        if (next) retellClientRef.current.mute();
+        else retellClientRef.current.unmute();
+      } catch {}
+      return;
+    }
     if (next) {
       if (recogRef.current) { try { recogRef.current.onend = null; recogRef.current.stop(); } catch {} }
       setListening(false);
@@ -282,39 +399,17 @@ function RetellCallModal({ open, onClose, defaultState }) {
   };
 
   const endCall = async () => {
+    phaseRef.current = 'ending';
     stopAudioAndMic();
-    if (!logId) { setPhase('idle'); return; }
-    setBusy(true); setErr('');
-    try {
-      const fullTranscript = transcript.map((m) => `${m.speaker}: ${m.text}`).join(String.fromCharCode(10));
-      await apiFetch(`/retell/calls/${logId}/complete`, {
-        method: 'POST',
-        body: JSON.stringify({
-          patient_state: stateCode,
-          requested_specialty: specialty,
-          requested_condition: condition,
-          preferred_time_note: preferredTime,
-          patient_notes: notes,
-          transcript: fullTranscript,
-          duration_seconds: Math.max(seconds, 5),
-        }),
-      });
-      setPhase('ended');
-    } catch (e) {
-      if (e instanceof ApiError && e.detail && e.detail.red_flag) {
-        setRedFlagAlert(e.detail.red_flag);
-      }
-      setErr(errText(e));
-    } finally {
-      setBusy(false);
-    }
+    await finalizeCallOnBackend();
   };
 
   const resetAndClose = () => {
+    phaseRef.current = 'idle';
     stopAudioAndMic();
     setPhase('idle');
     setTranscript([]);
-    setNotes('');
+    setBookedAppt(null);
     setLiveCaption('');
     setErr('');
     onClose();
@@ -326,112 +421,124 @@ function RetellCallModal({ open, onClose, defaultState }) {
     <Modal
       open={open}
       onClose={resetAndClose}
-      title="Call Clinic Reception (Retell AI)"
-      subtitle="Pure hands-free voice call agent. Speak naturally to request an appointment; the call summary and transcript are routed directly to the Doctor workspace."
-      maxWidth="max-w-xl"
+      title="Clinic Voice Reception"
+      subtitle="Speak with Clara, our voice reception assistant, to schedule an appointment directly."
+      maxWidth="max-w-md"
     >
       <div className="space-y-4">
         <Notice tone="error">{err}</Notice>
 
         {phase === 'idle' && (
-          <Card>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p className="text-lg font-medium" style={{ fontFamily: SERIF }}>Voice call with Retell AI Receptionist</p>
-                <p className="mt-1 text-sm text-[#0C1B48]/65">
-                  Allow microphone access when prompted. Speak your reason for visit and preferred slot — no typing required.
-                </p>
+          <div className="overflow-hidden rounded-[1.75rem] border border-[#0C1B48]/12 bg-white shadow-sm">
+            <div className="px-6 py-7 text-center text-[#EEF4FC]" style={{ backgroundColor: C.navy }}>
+              <div className="mx-auto grid h-16 w-16 place-items-center rounded-full bg-[#F2EA1E] text-[#0C1B48]">
+                <PhoneCall className="h-7 w-7" />
               </div>
-              <Chip tone="navy"><PhoneCall className="h-3.5 w-3.5" /> Voice Agent</Chip>
+              <p className="mt-4 text-2xl font-light" style={{ fontFamily: SERIF }}>Clara &middot; Clinic Reception</p>
+              <div className="mt-2 inline-flex items-center gap-2 rounded-full bg-[#EEF4FC]/10 px-3 py-1 text-xs text-[#EEF4FC]/90">
+                <span className="h-2 w-2 rounded-full bg-[#F2EA1E]" />
+                Voice Reception &middot; Available Now
+              </div>
             </div>
-            <div className="mt-4 grid gap-3 sm:grid-cols-2">
-              <Field label="Your current US state">
-                <Select value={stateCode} onChange={(e) => setStateCode(e.target.value)}>
-                  {meta.us_states.map((s) => <option key={s.code} value={s.code}>{s.name}</option>)}
-                </Select>
-              </Field>
-              <Field label="Reason for call">
-                <Select value={condition} onChange={(e) => setCondition(e.target.value)}>
-                  {meta.allowed_conditions.map((c) => <option key={c}>{c}</option>)}
-                </Select>
-              </Field>
-              <Field label="Preferred department">
-                <Select value={specialty} onChange={(e) => setSpecialty(e.target.value)}>
-                  <option>Family Medicine &amp; Urgent Care</option>
-                  <option>Internal Medicine &amp; Dermatology</option>
-                  <option>Urgent Care &amp; Allergies</option>
-                </Select>
-              </Field>
-              <Field label="Preferred slot / callback window">
-                <Input value={preferredTime} onChange={(e) => setPreferredTime(e.target.value)} placeholder="e.g., Today 5:00 PM" />
-              </Field>
-            </div>
-            <div className="mt-5 flex justify-end">
-              <Btn variant="lemon" size="lg" loading={busy} onClick={startCall}>
-                <PhoneCall className="h-4 w-4" /> Start Voice Call
+
+            <div className="space-y-5 p-6">
+              <div className="flex items-center justify-between gap-3 rounded-2xl bg-[#EEF4FC] px-4 py-3">
+                <span className="text-xs font-semibold uppercase tracking-wider text-[#0C1B48]/60">Calling from state</span>
+                <select
+                  value={stateCode}
+                  onChange={(e) => setStateCode(e.target.value)}
+                  className="rounded-full border border-[#0C1B48]/15 bg-white px-3 py-1 text-sm font-semibold text-[#0C1B48] outline-none"
+                >
+                  {meta.us_states.map((s) => (
+                    <option key={s.code} value={s.code}>{s.name} ({s.code})</option>
+                  ))}
+                </select>
+              </div>
+
+              <p className="text-center text-xs leading-relaxed text-[#0C1B48]/65">
+                Tap below and tell Clara your preferred doctor, date, time, and symptoms. She will book the appointment straight into the doctor&apos;s schedule.
+              </p>
+
+              <Btn variant="lemon" size="lg" loading={busy} onClick={startCall} className="w-full">
+                <PhoneCall className="h-4 w-4" /> Call Clinic Reception
               </Btn>
             </div>
-          </Card>
+          </div>
         )}
 
         {phase === 'calling' && (
-          <Card dark>
-            <div className="flex flex-col items-center py-4 text-center">
+          <div className="rounded-[1.75rem] px-6 py-8 text-center text-[#EEF4FC]" style={{ backgroundColor: C.navy }}>
+            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#62A7EA]">
+              {thinking ? 'Checking Doctor Schedule...' : speaking ? 'Clara Speaking' : muted ? 'Microphone Muted' : listening ? 'Listening...' : 'Connected'}
+            </p>
+            <p className="mt-1 text-2xl font-light" style={{ fontFamily: SERIF }}>Clara &middot; US Telemedicine</p>
+            <p className="mt-2 text-base font-semibold tabular-nums text-[#F2EA1E]">{mmss}</p>
+
+            <div className="my-6 flex justify-center">
               <motion.div
-                animate={{ scale: speaking || listening ? [1, 1.09, 1] : 1 }}
-                transition={{ duration: 1.4, repeat: Infinity, ease: 'easeInOut' }}
-                className="grid h-24 w-24 place-items-center rounded-full bg-[#F2EA1E] text-[#0C1B48] shadow-[0_0_50px_rgba(242,234,30,0.35)]"
+                animate={{ scale: speaking || listening ? [1, 1.08, 1] : 1 }}
+                transition={{ duration: 1.5, repeat: Infinity, ease: 'easeInOut' }}
+                className="grid h-24 w-24 place-items-center rounded-full bg-[#F2EA1E] text-[#0C1B48]"
               >
-                <PhoneCall className="h-10 w-10" />
+                <Volume2 className="h-9 w-9" />
               </motion.div>
-
-              <p className="mt-5 text-2xl font-light text-[#EEF4FC]" style={{ fontFamily: SERIF }}>US Telemedicine Clinic</p>
-              <p className="mt-1 text-xs uppercase tracking-[0.16em] text-[#62A7EA]">
-                {speaking ? 'Retell AI Agent Speaking...' : muted ? 'Microphone Muted' : listening ? 'Listening to Your Voice...' : 'Connected'}
-              </p>
-              <span className="mt-3 rounded-full bg-[#EEF4FC]/10 px-4 py-1 text-sm font-semibold tabular-nums text-[#F2EA1E]">{mmss}</span>
-
-              <div className="mt-6 w-full rounded-2xl bg-[#060D2A]/45 p-4 text-left text-xs text-[#EEF4FC]/85">
-                <p className="text-[0.65rem] font-semibold uppercase tracking-wider text-[#62A7EA]">Live Voice Caption</p>
-                <p className="mt-1.5 leading-relaxed">
-                  {liveCaption ? `You: "${liveCaption}..."` : transcript[transcript.length - 1]?.text || 'Connected to clinic reception.'}
-                </p>
-                {!micSupported ? (
-                  <p className="mt-2 text-[#F2EA1E]">Tip: Open in Chrome or Edge to use live microphone voice capture.</p>
-                ) : null}
-              </div>
-
-              <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-                <Btn variant={muted ? 'lemon' : 'light'} onClick={toggleMute}>
-                  {muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                  {muted ? 'Unmute Mic' : 'Mute Mic'}
-                </Btn>
-                <Btn variant="danger" loading={busy} onClick={endCall}>
-                  <PhoneOff className="h-4 w-4" /> End call and send to doctor
-                </Btn>
-              </div>
-              <p className="mt-3 text-[0.7rem] text-[#EEF4FC]/55">
-                Mode: {mode === 'live' ? 'Live Retell AI WebRTC' : 'Browser Voice Reception (ready for RETELL_API_KEY)'}
-              </p>
             </div>
-          </Card>
+
+            {bookedAppt && (
+              <div className="mb-4 rounded-2xl border border-[#F2EA1E]/60 bg-[#F2EA1E]/15 p-3.5 text-left text-xs text-[#EEF4FC]">
+                <p className="font-semibold text-[#F2EA1E]">Appointment Confirmed!</p>
+                <p className="mt-1">{bookedAppt.doctor_name} &middot; {bookedAppt.scheduled_label}</p>
+                <p className="opacity-80">Reason: {bookedAppt.condition_category}</p>
+              </div>
+            )}
+
+            <div className="rounded-2xl bg-[#EEF4FC]/10 p-4 text-left text-xs leading-relaxed text-[#EEF4FC]/90">
+              <p className="mb-1 text-[0.65rem] font-semibold uppercase tracking-wider text-[#62A7EA]">Live Caption</p>
+              <p>{liveCaption ? `You: "${liveCaption}..."` : transcript[transcript.length - 1]?.text || 'Connected.'}</p>
+              {!micSupported && callMode !== 'live' ? <p className="mt-2 text-[#F2EA1E]">Open in Chrome or Edge to use live microphone input.</p> : null}
+            </div>
+
+            <div className="mt-6 flex items-center justify-center gap-4">
+              <button
+                type="button"
+                onClick={toggleMute}
+                className="flex h-14 w-14 flex-col items-center justify-center rounded-full border border-[#EEF4FC]/25 transition-colors"
+                style={{ backgroundColor: muted ? '#F2EA1E' : 'rgba(238,244,252,0.1)', color: muted ? C.navy : C.frost }}
+                aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
+              >
+                {muted ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
+              </button>
+              <Btn variant="danger" size="lg" loading={busy} onClick={endCall}>
+                <PhoneOff className="h-4 w-4" /> End Call
+              </Btn>
+            </div>
+
+            <p className="mt-4 text-[0.68rem] text-[#EEF4FC]/50">
+              {callMode === 'live' ? 'Live Retell WebRTC Voice' : 'Clara Voice Reception'} &middot; {stateCode}
+            </p>
+          </div>
         )}
 
         {phase === 'ended' && (
-          <Card>
-            <div className="flex items-start gap-4">
-              <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-[#62A7EA]/20 text-[#1E4FA8]">
-                <CheckCircle2 className="h-6 w-6" />
-              </span>
-              <div>
-                <p className="text-xl" style={{ fontFamily: SERIF }}>Voice call logged for the doctor</p>
-                <p className="mt-1 text-sm text-[#0C1B48]/70">
-                  Your Retell AI voice call ({mmss}) for <strong>{condition}</strong> in <strong>{stateCode}</strong> has been saved. The doctor can review the full call summary and transcript in the Doctor Workspace under <strong>Retell AI calls</strong>.
-                </p>
-                <div className="mt-4">
-                  <Btn variant="primary" onClick={resetAndClose}>Done</Btn>
-                </div>
-              </div>
+          <Card className="text-center">
+            <span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-[#62A7EA]/20 text-[#1E4FA8]">
+              <CheckCircle2 className="h-7 w-7" />
+            </span>
+            <p className="mt-4 text-2xl font-light" style={{ fontFamily: SERIF }}>
+              {bookedAppt ? 'Appointment scheduled' : 'Call logged for the clinic'}
+            </p>
+            <p className="mt-2 text-sm text-[#0C1B48]/65">
+              {bookedAppt
+                ? `${bookedAppt.doctor_name} (${bookedAppt.condition_category}). Added to both your visits and the doctor's Appointments.`
+                : `Call duration ${mmss} (${stateCode}). The summary, transcript, and call cost are logged in the workspace.`}
+            </p>
+            <div className="mt-5 flex flex-col gap-2">
+              {bookedAppt && onBooked ? (
+                <Btn variant="primary" onClick={() => onBooked(bookedAppt.appointment_id)} className="w-full">
+                  View My Booked Appointment
+                </Btn>
+              ) : null}
+              <Btn variant={bookedAppt ? 'ghost' : 'primary'} onClick={resetAndClose} className="w-full">Done</Btn>
             </div>
           </Card>
         )}
@@ -602,11 +709,6 @@ function BookingModal({ doctor, stateCode, tz, onClose, onBooked }) {
               {meta.allowed_conditions.map((c) => <option key={c}>{c}</option>)}
             </Select>
           </Field>
-          <Field label="Preferred language">
-            <Select value={lang} onChange={(e) => setLang(e.target.value)}>
-              {meta.supported_languages.map((l) => <option key={l}>{l}</option>)}
-            </Select>
-          </Field>
           <Field label="Describe your symptoms / health details" className="sm:col-span-2" hint="Sent directly to your licensed doctor. Emergency symptoms automatically trigger 911 / 988 safety guidance.">
             <Textarea
               value={complaint}
@@ -717,11 +819,11 @@ function BookTab({ onBooked }) {
             <p className="text-sm text-[#0C1B48]/60">Only Admin-approved physicians licensed in your selected state are displayed.</p>
           </div>
           <Btn variant="lemon" size="sm" onClick={() => setRetellOpen(true)}>
-            <PhoneCall className="h-4 w-4" /> Call Clinic (Retell AI)
+            <PhoneCall className="h-4 w-4" /> Call Clinic Reception
           </Btn>
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid gap-4 sm:grid-cols-3">
           <Field label="Your US state (required)">
             <Select value={stateCode} onChange={(e) => setStateCode(e.target.value)}>
               {meta.us_states.map((s) => <option key={s.code} value={s.code}>{s.name} ({s.code})</option>)}
@@ -731,12 +833,6 @@ function BookTab({ onBooked }) {
             <Select value={specialty} onChange={(e) => setSpecialty(e.target.value)}>
               <option value="">All specialties</option>
               {specialties.map((s) => <option key={s} value={s}>{s}</option>)}
-            </Select>
-          </Field>
-          <Field label="Language">
-            <Select value={lang} onChange={(e) => setLang(e.target.value)}>
-              <option value="">Any language</option>
-              {meta.supported_languages.map((l) => <option key={l} value={l}>{l}</option>)}
             </Select>
           </Field>
           <Field label="Display timezone">
@@ -801,7 +897,7 @@ function BookTab({ onBooked }) {
                           ))}
                         </div>
                       </td>
-                      <td className="py-4 pr-4 text-xs text-[#0C1B48]/75">{langs.join(', ')}</td>
+                      <td className="py-4 pr-4 text-xs text-[#0C1B48]/75">English</td>
                       <td className="py-4 pr-4 font-semibold">${vFee}</td>
                       <td className="py-4 pr-4 font-semibold">${aFee}</td>
                       <td className="py-4 text-right">
@@ -825,7 +921,7 @@ function BookTab({ onBooked }) {
         onClose={() => setBookingDoc(null)}
         onBooked={(id) => { setBookingDoc(null); onBooked(id); }}
       />
-      <RetellCallModal open={retellOpen} onClose={() => setRetellOpen(false)} defaultState={stateCode} />
+      <RetellCallModal open={retellOpen} onClose={() => setRetellOpen(false)} defaultState={stateCode} tz={tz} onBooked={(id) => { setRetellOpen(false); onBooked(id); }} />
     </div>
   );
 }

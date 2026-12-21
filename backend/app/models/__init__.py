@@ -5,11 +5,14 @@ from app.models.clinical import (
     AsyncConsultMessage,
     ClinicalNote,
     DoctorAvailabilitySlot,
+    EmailOtpCode,
     PatientLabReport,
     PatientVitalLog,
     PaymentTransaction,
     Prescription,
     RetellCallLog,
+    RoleAccessPolicy,
+    SupportTicket,
 )
 
 __all__ = [
@@ -27,4 +30,7 @@ __all__ = [
     "PatientVitalLog",
     "PaymentTransaction",
     "RetellCallLog",
+    "EmailOtpCode",
+    "SupportTicket",
+    "RoleAccessPolicy",
 ]

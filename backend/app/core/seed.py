@@ -691,6 +691,30 @@ def ensure_v2_demo_data(db: Session) -> dict:
         )
         changed = True
 
+    # Ensure Retell demo calls carry cost_usd & seed one sample doctor support ticket
+    from app.models.clinical import SupportTicket
+    for rc in db.execute(select(RetellCallLog)).scalars().all():
+        if float(getattr(rc, "cost_usd", 0) or 0) <= 0:
+            rc.cost_usd = Decimal(str(round(max(0.05, ((rc.duration_seconds or 60) / 60.0) * 0.12), 4)))
+            changed = True
+
+    if not db.execute(select(SupportTicket)).scalars().first() and doc1_u:
+        db.add(
+            SupportTicket(
+                ticket_number="TKT-DEMO01",
+                raised_by_user_id=doc1_u.id,
+                raised_by_role="doctor",
+                raised_by_name=doc1_u.full_name,
+                raised_by_email=doc1_u.email,
+                subject="Slot visibility check for Texas afternoon appointments",
+                category="Scheduling",
+                description="Please confirm that afternoon CST live video slots appear correctly for Texas patients.",
+                status="open",
+                created_at=now - timedelta(hours=3),
+            )
+        )
+        changed = True
+
     if changed:
         db.commit()
     return {"updated": changed}
