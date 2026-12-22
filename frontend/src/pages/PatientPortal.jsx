@@ -1,470 +1,1014 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Activity, AlertTriangle, CalendarClock, Check, ChevronDown, CreditCard, Download, FileText, HeartPulse, Languages, Paperclip, Pill, Search, Send, Stethoscope, Upload, User, Video, ShieldCheck, Clock, MapPin } from 'lucide-react';
+import {
+  CalendarClock, CheckCircle2, ClipboardList, Clock, CreditCard, Download, Eye,
+  FileJson, FileText, FolderOpen, Languages, MessageSquare, Mic, MicOff, PhoneCall,
+  PhoneOff, Pill, Plus, Send, ShieldCheck, Stethoscope, Upload, User, Video, Volume2, VolumeX, X,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { apiFetch } from '../lib/api';
-import { errText, fmtWhen, humanize, nameOf, pickList, saveBlob, sendFlexible } from '../lib/flex';
+import { RetellWebClient } from 'retell-client-js-sdk';
+import { apiFetch, ApiError } from '../lib/api';
+import { errText, fmtWhen, humanize, nameOf, pickList, saveBlob } from '../lib/flex';
 import PortalShell from '../components/PortalShell';
-import LiveNumber from '../components/fx/LiveNumber';
-import { Btn, C, Card, Chip, Empty, Field, Input, Notice, Pretty, Reveal, SectionHead, Seg, SERIF, Select, Spinner, Textarea } from '../components/ui/kit';
+import {
+  Btn, C, Card, Chip, Empty, Field, Input, Notice, Pretty, Reveal, SectionHead, Seg, SERIF, Select, Spinner, Textarea,
+} from '../components/ui/kit';
 import { EASE } from '../lib/fx';
 
 const TABS = [
-  { id: 'book', label: 'Find doctors and book', short: 'Book', icon: Stethoscope, heading: 'Find a doctor', subtitle: 'Choose your state first. You will only see doctors licensed where you are right now.' },
-  { id: 'visits', label: 'My visits, video and eRx', short: 'Visits', icon: Video, heading: 'My visits', subtitle: 'Check in to the waiting room, join your video visit, message your doctor, and download prescriptions.' },
-  { id: 'labs', label: 'Labs and day-3 vitals', short: 'Labs', icon: Activity, heading: 'Labs and vitals', subtitle: 'Log how you feel and get lab reports explained in plain language.' },
-  { id: 'profile', label: 'Profile, pharmacy and ID', short: 'Profile', icon: User, heading: 'Your profile', subtitle: 'Keep your details, preferred pharmacy, insurance card, and photo ID up to date.' },
+  {
+    id: 'book',
+    label: 'Find a doctor',
+    short: 'Book',
+    icon: Stethoscope,
+    heading: 'Find a licensed doctor',
+    subtitle: 'Filter verified US doctors by your state and specialty, then book directly from the table or call our clinic reception line.',
+  },
+  {
+    id: 'visits',
+    label: 'My visits and records',
+    short: 'Visits',
+    icon: CalendarClock,
+    heading: 'Appointments and health records',
+    subtitle: 'Track your present and past visits in one clean table. Click any appointment to view health details, attached reports, and prescribed tablets.',
+  },
+  {
+    id: 'profile',
+    label: 'Profile, pharmacy and ID',
+    short: 'Profile',
+    icon: User,
+    heading: 'Your profile and pharmacy',
+    subtitle: 'Keep your preferred US pharmacy, allergies, health insurance card, and photo ID up to date.',
+  },
 ];
 
-const dId = (d) => (d && (d.doctor_id ?? d.id ?? d.user_id));
-const initials = (s) => String(s).replace(/^Dr\.?\s*/i, '').split(/\s+/).slice(0, 2).map((w) => w[0]).join('').toUpperCase();
+const DOC_TYPES = ['Old Prescription', 'X-Ray', 'Scan Report', 'Lab Report', 'Medical Record'];
 
-/* ---------------------------------------------------------------- BOOK */
+const dId = (d) => d.doctor_id ?? d.id;
+const apptId = (a) => a.appointment_id ?? a.id;
+const apptWhen = (a) => a.scheduled_start_utc ?? a.scheduled_start ?? a.scheduled_at ?? a.start_time ?? a.created_at;
+const isPastVisit = (a) => /complet|cancel|no_show/i.test(String(a.status || ''));
+const isAsyncVisit = (a) => /async/i.test(String(a.visit_type || ''));
+const statusTone = (s) => {
+  const t = String(s || '').toLowerCase();
+  if (t.includes('no_show') || t.includes('cancel')) return 'coral';
+  if (t.includes('complet')) return 'glacier';
+  return 'lemon';
+};
 
 function normSlots(list, tz) {
-  return list
+  return (list || [])
     .map((s) => {
-      const v = typeof s === 'string' ? s : (s && (s.start ?? s.start_time ?? s.slot_start ?? s.starts_at ?? s.datetime ?? s.iso ?? s.time)) || '';
-      if (!v) return null;
-      const d = new Date(v);
-      if (Number.isNaN(d.getTime())) return { value: v, day: 'Available', time: String((s && s.label) || v) };
-      const f = (o) => new Intl.DateTimeFormat('en-US', { timeZone: tz, ...o }).format(d);
-      return { value: v, day: f({ weekday: 'short', month: 'short', day: 'numeric' }), time: f({ hour: 'numeric', minute: '2-digit' }) };
+      const iso = typeof s === 'string' ? s : s.start_utc ?? s.start_time ?? s.slot_start ?? s.datetime ?? s.iso;
+      const label = typeof s === 'object' && s.label ? s.label : fmtWhen(iso, tz);
+      return iso ? { iso, label } : null;
     })
     .filter(Boolean);
 }
 
-function SlotPicker({ slots, value, onChange, loading }) {
-  const days = useMemo(() => {
-    const m = new Map();
-    slots.forEach((s) => { if (!m.has(s.day)) m.set(s.day, []); m.get(s.day).push(s); });
-    return [...m.entries()];
-  }, [slots]);
-  const [day, setDay] = useState(null);
-  if (loading) return <div className="grid grid-cols-3 gap-2">{[0, 1, 2, 3, 4, 5].map((i) => <div key={i} className="h-10 animate-pulse rounded-xl bg-[#0C1B48]/10" />)}</div>;
-  if (!days.length) return <Notice tone="info">No open times for this doctor in your time zone right now. Try another doctor or check back soon.</Notice>;
-  const cur = days.find(([d]) => d === day) || days[0];
+async function openFileInNewTab(path, filename) {
+  const blob = await apiFetch(path, { responseType: 'blob' });
+  const url = URL.createObjectURL(blob);
+  const w = window.open(url, '_blank', 'noopener,noreferrer');
+  if (!w) saveBlob(blob, filename || 'document.pdf');
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+/* ----------------------------------------------------- MODAL SHELL */
+
+function Modal({ open, onClose, title, subtitle, maxWidth = 'max-w-3xl', children }) {
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
   return (
-    <div>
-      <div className="mb-3 flex gap-2 overflow-x-auto pb-1">
-        {days.map(([d]) => (
-          <button key={d} type="button" onClick={() => setDay(d)} className="shrink-0 rounded-full border px-4 py-2 text-sm font-semibold transition-colors" style={{ backgroundColor: cur[0] === d ? C.navy : '#fff', color: cur[0] === d ? C.frost : C.navy, borderColor: cur[0] === d ? C.navy : 'rgba(12,27,72,0.15)' }}>{d}</button>
-        ))}
-      </div>
-      <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
-        {cur[1].map((s, i) => {
-          const on = value === s.value;
-          return (
-            <motion.button key={s.value} type="button" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.03, duration: 0.4, ease: EASE }} whileHover={{ y: -2 }} whileTap={{ scale: 0.95 }} onClick={() => onChange(s.value)} aria-pressed={on} className="rounded-xl border px-2 py-2.5 text-sm font-semibold transition-colors" style={{ backgroundColor: on ? C.lemon : '#fff', borderColor: on ? C.lemon : 'rgba(12,27,72,0.15)', color: C.navy }}>{s.time}</motion.button>
-          );
-        })}
-      </div>
-    </div>
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-[#060D2A]/70 p-4 "
+          onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+        >
+          <motion.div
+            initial={{ opacity: 0, y: 24, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 12, scale: 0.98 }}
+            transition={{ duration: 0.28, ease: EASE }}
+            className={`relative flex max-h-[90vh] w-full ${maxWidth} flex-col overflow-hidden rounded-[2rem] border border-[#0C1B48]/15 bg-[#EEF4FC] text-[#0C1B48] shadow-[0_30px_90px_-20px_rgba(6,13,42,0.65)]`}
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-[#0C1B48]/10 bg-white px-6 py-5">
+              <div>
+                <h2 className="text-[1.6rem] font-light leading-tight tracking-[-0.02em]" style={{ fontFamily: SERIF }}>{title}</h2>
+                {subtitle ? <p className="mt-1 text-sm text-[#0C1B48]/60">{subtitle}</p> : null}
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close modal"
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full border border-[#0C1B48]/15 bg-[#EEF4FC] text-[#0C1B48] transition-colors hover:bg-[#0C1B48] hover:text-[#EEF4FC]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="overflow-y-auto p-6">{children}</div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }
 
-function BookTab({ onBooked }) {
+/* ------------------------------------------- RETELL AI CLINIC CALL */
+
+function RetellCallModal({ open, onClose, defaultState, tz = 'America/Chicago', onBooked }) {
   const { meta, setRedFlagAlert } = useAuth();
-  const states = meta.us_states;
-  const tzs = meta.us_timezones;
-  const [stateCode, setStateCode] = useState('');
-  const [specialty, setSpecialty] = useState('');
-  const [language, setLanguage] = useState('');
-  const [tz, setTz] = useState(() => {
-    try { const z = Intl.DateTimeFormat().resolvedOptions().timeZone; return tzs.includes(z) ? z : tzs[0]; } catch { return tzs[0]; }
-  });
-  const [all, setAll] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [err, setErr] = useState('');
-  const [doc, setDoc] = useState(null);
-  const [vt, setVt] = useState('live_video');
-  const [slots, setSlots] = useState([]);
-  const [slotsLoading, setSlotsLoading] = useState(false);
-  const [slot, setSlot] = useState('');
-  const [form, setForm] = useState({ condition: meta.allowed_conditions[0] || '', chief_complaint: '', language: 'English', payment_method: 'stripe_card' });
+  const [phase, setPhase] = useState('idle'); // idle | calling | ended
+  const [logId, setLogId] = useState(null);
+  const [callMode, setCallMode] = useState('voice_reception'); // live | voice_reception
+  const [seconds, setSeconds] = useState(0);
+  const [muted, setMuted] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [thinking, setThinking] = useState(false);
+  const [liveCaption, setLiveCaption] = useState('');
+  const [micSupported, setMicSupported] = useState(true);
+  const [stateCode, setStateCode] = useState(defaultState || 'TX');
+  const [transcript, setTranscript] = useState([]);
+  const [bookedAppt, setBookedAppt] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [bookErr, setBookErr] = useState('');
-  const [done, setDone] = useState(null);
+  const [err, setErr] = useState('');
+
+  const retellClientRef = useRef(null);
+  const recogRef = useRef(null);
+  const mutedRef = useRef(false);
+  const phaseRef = useRef('idle');
+  const logIdRef = useRef(null);
+  const transcriptRef = useRef([]);
+  const secondsRef = useRef(0);
+
+  useEffect(() => { mutedRef.current = muted; }, [muted]);
+  useEffect(() => { phaseRef.current = phase; }, [phase]);
+  useEffect(() => { logIdRef.current = logId; }, [logId]);
+  useEffect(() => { transcriptRef.current = transcript; }, [transcript]);
+  useEffect(() => { secondsRef.current = seconds; }, [seconds]);
+  useEffect(() => { if (defaultState) setStateCode(defaultState); }, [defaultState]);
 
   useEffect(() => {
-    apiFetch('/patients/me').then((d) => {
-      const p = (d && (d.patient || d.profile)) || d || {};
-      const st = p.state || p.state_code || p.home_state;
-      if (st) setStateCode((s) => s || st);
-      const lg = p.preferred_language || p.language;
-      if (lg && meta.supported_languages.includes(lg)) setForm((f) => ({ ...f, language: lg }));
-    }).catch(() => {});
-  }, [meta.supported_languages]);
+    if (phase !== 'calling') return undefined;
+    const t = setInterval(() => setSeconds((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [phase]);
 
-  useEffect(() => {
-    setDoc(null);
-    if (!stateCode) { setAll([]); return undefined; }
-    let live = true;
-    setLoading(true);
-    setErr('');
-    apiFetch(`/doctors/discover?state=${stateCode}`)
-      .then((d) => { if (live) setAll(pickList(d)); })
-      .catch((e) => { if (live) { setErr(errText(e)); setAll([]); } })
-      .finally(() => { if (live) setLoading(false); });
-    return () => { live = false; };
+  const stopAudioAndMic = useCallback(() => {
+    if (retellClientRef.current) {
+      try { retellClientRef.current.stopCall(); } catch {}
+      retellClientRef.current = null;
+    }
+    if (recogRef.current) {
+      try { recogRef.current.onend = null; recogRef.current.stop(); } catch {}
+      recogRef.current = null;
+    }
+    setListening(false);
+    setSpeaking(false);
+    if (typeof window !== 'undefined' && window.speechSynthesis) {
+      try { window.speechSynthesis.cancel(); } catch {}
+    }
+  }, []);
+
+  const finalizeCallOnBackend = useCallback(async () => {
+    if (!logIdRef.current) { setPhase('ended'); return; }
+    setBusy(true);
+    try {
+      const fullTranscript = transcriptRef.current.map((m) => `${m.speaker}: ${m.text}`).join(String.fromCharCode(10));
+      const res = await apiFetch(`/retell/calls/${logIdRef.current}/complete`, {
+        method: 'POST',
+        body: JSON.stringify({
+          patient_state: stateCode,
+          transcript: fullTranscript,
+          duration_seconds: Math.max(secondsRef.current, 5),
+        }),
+      });
+      if (res?.booked_appointment) {
+        setBookedAppt(res.booked_appointment);
+      }
+      setPhase('ended');
+    } catch (e) {
+      setErr(errText(e));
+      setPhase('ended');
+    } finally {
+      setBusy(false);
+    }
   }, [stateCode]);
 
-  const specialties = useMemo(() => [...new Set(all.map((d) => d.specialty).filter(Boolean))], [all]);
-  const shown = useMemo(
-    () => all.filter((d) =>
-      (!specialty || String(d.specialty || '').toLowerCase() === specialty.toLowerCase()) &&
-      (!language || !Array.isArray(d.languages_spoken ?? d.languages) || (d.languages_spoken ?? d.languages).some((l) => String(l).toLowerCase() === language.toLowerCase()))
-    ),
-    [all, specialty, language]
+  const speakOutRef = useRef(null);
+
+  const startMicListener = useCallback(() => {
+    if (typeof window === 'undefined' || mutedRef.current || phaseRef.current !== 'calling') return;
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { setMicSupported(false); return; }
+    setMicSupported(true);
+    try {
+      if (recogRef.current) {
+        try { recogRef.current.onend = null; recogRef.current.stop(); } catch {}
+      }
+      const r = new SR();
+      r.lang = 'en-US';
+      r.continuous = false;
+      r.interimResults = true;
+      r.onstart = () => setListening(true);
+      r.onresult = async (ev) => {
+        let interim = '';
+        let finalText = '';
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const piece = ev.results[i][0].transcript;
+          if (ev.results[i].isFinal) finalText += piece;
+          else interim += piece;
+        }
+        if (interim) setLiveCaption(interim);
+        if (finalText.trim() && logIdRef.current) {
+          const spoken = finalText.trim();
+          setLiveCaption('');
+          setListening(false);
+          setThinking(true);
+          setErr('');
+          const nextHist = [...transcriptRef.current, { speaker: 'Patient', text: spoken }];
+          setTranscript(nextHist);
+          try {
+            const turn = await apiFetch(`/retell/calls/${logIdRef.current}/turn`, {
+              method: 'POST',
+              body: JSON.stringify({
+                spoken_text: spoken,
+                patient_state: stateCode,
+                patient_timezone: tz,
+                history: nextHist,
+              }),
+            });
+            const replyText = turn.reply || 'Thank you, I have noted that.';
+            setTranscript((prev) => [...prev, { speaker: 'Clara (Clinic Reception)', text: replyText }]);
+            if (turn.booked && turn.appointment) {
+              setBookedAppt(turn.appointment);
+            }
+            if (speakOutRef.current) speakOutRef.current(replyText);
+          } catch (e2) {
+            if (e2 instanceof ApiError && e2.detail && e2.detail.red_flag) {
+              setRedFlagAlert(e2.detail.red_flag);
+            }
+            setErr(errText(e2));
+          } finally {
+            setThinking(false);
+          }
+        }
+      };
+      r.onerror = () => { setListening(false); };
+      r.onend = () => {
+        setListening(false);
+        if (phaseRef.current === 'calling' && !mutedRef.current && !window.speechSynthesis?.speaking) {
+          setTimeout(() => {
+            if (phaseRef.current === 'calling' && !mutedRef.current) startMicListener();
+          }, 600);
+        }
+      };
+      recogRef.current = r;
+      r.start();
+    } catch {
+      setListening(false);
+    }
+  }, [stateCode, tz, setRedFlagAlert]);
+
+  const speakOut = useCallback((txt) => {
+    if (typeof window === 'undefined' || !window.speechSynthesis) {
+      startMicListener();
+      return;
+    }
+    try {
+      if (recogRef.current) {
+        try { recogRef.current.onend = null; recogRef.current.stop(); } catch {}
+      }
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(txt);
+      u.rate = 1.0;
+      u.onstart = () => setSpeaking(true);
+      u.onend = () => {
+        setSpeaking(false);
+        if (phaseRef.current === 'calling' && !mutedRef.current) startMicListener();
+      };
+      u.onerror = () => {
+        setSpeaking(false);
+        if (phaseRef.current === 'calling' && !mutedRef.current) startMicListener();
+      };
+      window.speechSynthesis.speak(u);
+    } catch {
+      setSpeaking(false);
+    }
+  }, [startMicListener]);
+
+  useEffect(() => { speakOutRef.current = speakOut; }, [speakOut]);
+
+  const startCall = async () => {
+    setBusy(true); setErr(''); setSeconds(0); setMuted(false); setLiveCaption(''); setBookedAppt(null);
+    try {
+      const res = await apiFetch('/retell/web-call', {
+        method: 'POST',
+        body: JSON.stringify({ state_code: stateCode, requested_specialty: 'General Telehealth' }),
+      });
+      setLogId(res.log_id);
+      logIdRef.current = res.log_id;
+      const first = [{ speaker: 'Clara (Clinic Reception)', text: res.greeting }];
+      setTranscript(first);
+      transcriptRef.current = first;
+
+      if (res.mode === 'live' && res.access_token) {
+        setCallMode('live');
+        const client = new RetellWebClient();
+        retellClientRef.current = client;
+
+        client.on('call_started', () => {
+          setListening(true);
+        });
+        client.on('agent_start_talking', () => {
+          setSpeaking(true);
+          setListening(false);
+        });
+        client.on('agent_stop_talking', () => {
+          setSpeaking(false);
+          setListening(true);
+        });
+        client.on('update', (upd) => {
+          if (Array.isArray(upd?.transcript) && upd.transcript.length) {
+            const mapped = upd.transcript.map((item) => ({
+              speaker: item.role === 'agent' ? 'Clara (Clinic Reception)' : 'Patient',
+              text: item.content,
+            }));
+            setTranscript(mapped);
+            transcriptRef.current = mapped;
+            const last = mapped[mapped.length - 1];
+            if (last?.text) setLiveCaption(last.role === 'user' ? last.text : '');
+          }
+        });
+        client.on('call_ended', () => {
+          if (phaseRef.current === 'calling') {
+            retellClientRef.current = null;
+            finalizeCallOnBackend();
+          }
+        });
+        client.on('error', (e) => {
+          setErr(typeof e === 'string' ? e : 'Voice connection interrupted.');
+          stopAudioAndMic();
+        });
+
+        setPhase('calling');
+        phaseRef.current = 'calling';
+        await client.startCall({ accessToken: res.access_token });
+      } else {
+        setCallMode('voice_reception');
+        setPhase('calling');
+        phaseRef.current = 'calling';
+        speakOut(res.greeting);
+      }
+    } catch (e) {
+      stopAudioAndMic();
+      setPhase('idle');
+      setErr(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleMute = () => {
+    const next = !muted;
+    setMuted(next);
+    mutedRef.current = next;
+    if (callMode === 'live' && retellClientRef.current) {
+      try {
+        if (next) retellClientRef.current.mute();
+        else retellClientRef.current.unmute();
+      } catch {}
+      return;
+    }
+    if (next) {
+      if (recogRef.current) { try { recogRef.current.onend = null; recogRef.current.stop(); } catch {} }
+      setListening(false);
+    } else if (phase === 'calling' && !speaking) {
+      startMicListener();
+    }
+  };
+
+  const endCall = async () => {
+    phaseRef.current = 'ending';
+    stopAudioAndMic();
+    await finalizeCallOnBackend();
+  };
+
+  const resetAndClose = () => {
+    phaseRef.current = 'idle';
+    stopAudioAndMic();
+    setPhase('idle');
+    setTranscript([]);
+    setBookedAppt(null);
+    setLiveCaption('');
+    setErr('');
+    onClose();
+  };
+
+  const mmss = `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+
+  return (
+    <Modal
+      open={open}
+      onClose={resetAndClose}
+      title="Clinic Voice Reception"
+      subtitle="Speak with Clara, our voice reception assistant, to schedule an appointment directly."
+      maxWidth="max-w-md"
+    >
+      <div className="space-y-4">
+        <Notice tone="error">{err}</Notice>
+
+        {phase === 'idle' && (
+          <div className="overflow-hidden rounded-[1.75rem] border border-[#0C1B48]/12 bg-white shadow-sm">
+            <div className="px-6 py-7 text-center text-[#EEF4FC]" style={{ backgroundColor: C.navy }}>
+              <div className="mx-auto grid h-16 w-16 place-items-center rounded-full bg-[#F2EA1E] text-[#0C1B48]">
+                <PhoneCall className="h-7 w-7" />
+              </div>
+              <p className="mt-4 text-2xl font-light" style={{ fontFamily: SERIF }}>Clara &middot; Clinic Reception</p>
+              <div className="mt-2 inline-flex items-center gap-2 rounded-full bg-[#EEF4FC]/10 px-3 py-1 text-xs text-[#EEF4FC]/90">
+                <span className="h-2 w-2 rounded-full bg-[#F2EA1E]" />
+                Voice Reception &middot; Available Now
+              </div>
+            </div>
+
+            <div className="space-y-5 p-6">
+              <div className="flex items-center justify-between gap-3 rounded-2xl bg-[#EEF4FC] px-4 py-3">
+                <span className="text-xs font-semibold uppercase tracking-wider text-[#0C1B48]/60">Calling from state</span>
+                <select
+                  value={stateCode}
+                  onChange={(e) => setStateCode(e.target.value)}
+                  className="rounded-full border border-[#0C1B48]/15 bg-white px-3 py-1 text-sm font-semibold text-[#0C1B48] outline-none"
+                >
+                  {meta.us_states.map((s) => (
+                    <option key={s.code} value={s.code}>{s.name} ({s.code})</option>
+                  ))}
+                </select>
+              </div>
+
+              <p className="text-center text-xs leading-relaxed text-[#0C1B48]/65">
+                Tap below and tell Clara your preferred doctor, date, time, and symptoms. She will book the appointment straight into the doctor&apos;s schedule.
+              </p>
+
+              <Btn variant="lemon" size="lg" loading={busy} onClick={startCall} className="w-full">
+                <PhoneCall className="h-4 w-4" /> Call Clinic Reception
+              </Btn>
+            </div>
+          </div>
+        )}
+
+        {phase === 'calling' && (
+          <div className="rounded-[1.75rem] px-6 py-8 text-center text-[#EEF4FC]" style={{ backgroundColor: C.navy }}>
+            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#62A7EA]">
+              {thinking ? 'Checking Doctor Schedule...' : speaking ? 'Clara Speaking' : muted ? 'Microphone Muted' : listening ? 'Listening...' : 'Connected'}
+            </p>
+            <p className="mt-1 text-2xl font-light" style={{ fontFamily: SERIF }}>Clara &middot; US Telemedicine</p>
+            <p className="mt-2 text-base font-semibold tabular-nums text-[#F2EA1E]">{mmss}</p>
+
+            <div className="my-6 flex justify-center">
+              <motion.div
+                animate={{ scale: speaking || listening ? [1, 1.08, 1] : 1 }}
+                transition={{ duration: 1.5, repeat: Infinity, ease: 'easeInOut' }}
+                className="grid h-24 w-24 place-items-center rounded-full bg-[#F2EA1E] text-[#0C1B48]"
+              >
+                <Volume2 className="h-9 w-9" />
+              </motion.div>
+            </div>
+
+            {bookedAppt && (
+              <div className="mb-4 rounded-2xl border border-[#F2EA1E]/60 bg-[#F2EA1E]/15 p-3.5 text-left text-xs text-[#EEF4FC]">
+                <p className="font-semibold text-[#F2EA1E]">Appointment Confirmed!</p>
+                <p className="mt-1">{bookedAppt.doctor_name} &middot; {bookedAppt.scheduled_label}</p>
+                <p className="opacity-80">Reason: {bookedAppt.condition_category}</p>
+              </div>
+            )}
+
+            <div className="rounded-2xl bg-[#EEF4FC]/10 p-4 text-left text-xs leading-relaxed text-[#EEF4FC]/90">
+              <p className="mb-1 text-[0.65rem] font-semibold uppercase tracking-wider text-[#62A7EA]">Live Caption</p>
+              <p>{liveCaption ? `You: "${liveCaption}..."` : transcript[transcript.length - 1]?.text || 'Connected.'}</p>
+              {!micSupported && callMode !== 'live' ? <p className="mt-2 text-[#F2EA1E]">Open in Chrome or Edge to use live microphone input.</p> : null}
+            </div>
+
+            <div className="mt-6 flex items-center justify-center gap-4">
+              <button
+                type="button"
+                onClick={toggleMute}
+                className="flex h-14 w-14 flex-col items-center justify-center rounded-full border border-[#EEF4FC]/25 transition-colors"
+                style={{ backgroundColor: muted ? '#F2EA1E' : 'rgba(238,244,252,0.1)', color: muted ? C.navy : C.frost }}
+                aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
+              >
+                {muted ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
+              </button>
+              <Btn variant="danger" size="lg" loading={busy} onClick={endCall}>
+                <PhoneOff className="h-4 w-4" /> End Call
+              </Btn>
+            </div>
+
+            <p className="mt-4 text-[0.68rem] text-[#EEF4FC]/50">
+              {callMode === 'live' ? 'Live Retell WebRTC Voice' : 'Clara Voice Reception'} &middot; {stateCode}
+            </p>
+          </div>
+        )}
+
+        {phase === 'ended' && (
+          <Card className="text-center">
+            <span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-[#62A7EA]/20 text-[#1E4FA8]">
+              <CheckCircle2 className="h-7 w-7" />
+            </span>
+            <p className="mt-4 text-2xl font-light" style={{ fontFamily: SERIF }}>
+              {bookedAppt ? 'Appointment scheduled' : 'Call logged for the clinic'}
+            </p>
+            <p className="mt-2 text-sm text-[#0C1B48]/65">
+              {bookedAppt
+                ? `${bookedAppt.doctor_name} (${bookedAppt.condition_category}). Added to both your visits and the doctor's Appointments.`
+                : `Call duration ${mmss} (${stateCode}). The summary, transcript, and call cost are logged in the workspace.`}
+            </p>
+            <div className="mt-5 flex flex-col gap-2">
+              {bookedAppt && onBooked ? (
+                <Btn variant="primary" onClick={() => onBooked(bookedAppt.appointment_id)} className="w-full">
+                  View My Booked Appointment
+                </Btn>
+              ) : null}
+              <Btn variant={bookedAppt ? 'ghost' : 'primary'} onClick={resetAndClose} className="w-full">Done</Btn>
+            </div>
+          </Card>
+        )}
+      </div>
+    </Modal>
   );
+}
+
+/* ----------------------------------------------------- BOOKING MODAL */
+
+function BookingModal({ doctor, stateCode, tz, onClose, onBooked }) {
+  const { meta, setRedFlagAlert } = useAuth();
+  const [visitType, setVisitType] = useState('live_video');
+  const [slots, setSlots] = useState([]);
+  const [slotsLoading, setSlotsLoading] = useState(false);
+  const [slotIso, setSlotIso] = useState('');
+  const [condition, setCondition] = useState(meta.allowed_conditions[0] || 'Cold & Flu');
+  const [complaint, setComplaint] = useState('');
+  const [lang, setLang] = useState('English');
+  const [payment, setPayment] = useState('stripe_card');
+  const [docType, setDocType] = useState('Old Prescription');
+  const [docTitle, setDocTitle] = useState('');
+  const [docFile, setDocFile] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const fileRef = useRef(null);
 
   useEffect(() => {
-    setSlot('');
-    setSlots([]);
-    if (!doc || vt !== 'live_video') return undefined;
-    let live = true;
+    if (!doctor) return;
+    setErr('');
     setSlotsLoading(true);
-    apiFetch(`/doctors/${dId(doc)}/available-slots?patient_timezone=${encodeURIComponent(tz)}`)
-      .then((d) => { if (live) setSlots(normSlots(pickList(d, ['slots', 'available_slots']), tz)); })
-      .catch(() => { if (live) setSlots([]); })
-      .finally(() => { if (live) setSlotsLoading(false); });
-    return () => { live = false; };
-  }, [doc, vt, stateCode, tz]);
+    apiFetch(`/doctors/${dId(doctor)}/available-slots?patient_timezone=${encodeURIComponent(tz)}`)
+      .then((d) => {
+        const list = normSlots(pickList(d, ['slots', 'available_slots']), tz);
+        setSlots(list);
+        setSlotIso(list[0]?.iso || '');
+      })
+      .catch(() => setSlots([]))
+      .finally(() => setSlotsLoading(false));
+  }, [doctor, tz]);
 
-  const live$ = doc ? (doc.live_video_fee_usd ?? doc.video_fee_usd ?? doc.live_fee_usd ?? meta.default_live_video_fee_usd) : meta.default_live_video_fee_usd;
-  const async$ = doc ? (doc.async_express_fee_usd ?? doc.async_fee_usd ?? doc.express_fee_usd ?? meta.default_async_express_fee_usd) : meta.default_async_express_fee_usd;
-  const price = vt === 'live_video' ? live$ : async$;
+  if (!doctor) return null;
+
+  const videoFee = Number(doctor.live_video_fee_usd ?? meta.default_live_video_fee_usd ?? 69);
+  const asyncFee = Number(doctor.async_express_fee_usd ?? meta.default_async_express_fee_usd ?? 29);
+  const fee = visitType === 'live_video' ? videoFee : asyncFee;
 
   const submit = async (e) => {
     e.preventDefault();
-    setBookErr('');
-    if (vt === 'live_video' && !slot) { setBookErr('Choose a time slot first.'); return; }
-    if (form.chief_complaint.trim().length < 3) { setBookErr('Tell your doctor briefly what is wrong.'); return; }
-    setBusy(true);
+    if (!complaint.trim()) { setErr('Please describe your health concern for the doctor.'); return; }
+    if (visitType === 'live_video' && !slotIso) { setErr('Please pick an available appointment time slot.'); return; }
+    setBusy(true); setErr('');
     try {
       const body = {
-        doctor_id: dId(doc),
-        visit_type: vt,
+        doctor_id: dId(doctor),
+        visit_type: visitType,
         patient_physical_state: stateCode,
         patient_timezone: tz,
-        scheduled_start_utc: vt === 'live_video' ? slot : null,
-        condition_category: form.condition,
-        chief_complaint: form.chief_complaint.trim(),
-        preferred_language: form.language,
-        payment_method: form.payment_method,
+        condition_category: condition,
+        chief_complaint: complaint.trim(),
+        preferred_language: lang,
+        payment_method: payment,
       };
+      if (visitType === 'live_video' && slotIso) body.scheduled_start_utc = slotIso;
       const res = await apiFetch('/appointments', { method: 'POST', body: JSON.stringify(body) });
-      const a = (res && (res.appointment || res)) || {};
-      setDone({ id: a.appointment_id ?? a.id ?? (res && res.appointment_id), at: slot });
-    } catch (err2) {
-      if (err2 && err2.detail && err2.detail.red_flag) {
-        setRedFlagAlert(err2.detail.red_flag);
-        setBookErr('Booking stopped: what you described matched emergency signs.');
-      } else {
-        setBookErr(errText(err2));
+      const newId = apptId(res);
+
+      // Optional document upload tied directly to this appointment
+      if (docFile && newId) {
+        const fd = new FormData();
+        fd.append('title', docTitle.trim() || docFile.name);
+        fd.append('document_type', docType);
+        fd.append('appointment_id', String(newId));
+        fd.append('file', docFile);
+        await apiFetch('/patients/me/labs', { method: 'POST', body: fd }).catch(() => {});
       }
+
+      onBooked(newId);
+    } catch (e2) {
+      if (e2 instanceof ApiError && e2.detail && e2.detail.red_flag) {
+        setRedFlagAlert(e2.detail.red_flag);
+      }
+      setErr(errText(e2));
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="grid gap-6 lg:grid-cols-[1.05fr_0.95fr]">
-      <div className="space-y-5">
-        <Card>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Your state (required)" className="sm:col-span-2">
-              <Select value={stateCode} onChange={(e) => setStateCode(e.target.value)}>
-                <option value="">Select the state you are in</option>
-                {states.map((s) => <option key={s.code} value={s.code}>{s.name}</option>)}
+    <Modal
+      open={!!doctor}
+      onClose={onClose}
+      title={`Book with ${nameOf(doctor)}`}
+      subtitle={`${doctor.specialty || 'Licensed Physician'} · State: ${stateCode} · ${tz}`}
+    >
+      <form onSubmit={submit} className="space-y-5">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <button
+            type="button"
+            onClick={() => setVisitType('live_video')}
+            className="rounded-2xl border p-4 text-left transition-all"
+            style={{
+              backgroundColor: visitType === 'live_video' ? C.lemon : '#FFFFFF',
+              borderColor: visitType === 'live_video' ? C.navy : 'rgba(12,27,72,0.12)',
+            }}
+          >
+            <div className="flex items-center justify-between">
+              <Video className="h-5 w-5" />
+              <span className="text-2xl font-light" style={{ fontFamily: SERIF }}>${videoFee}</span>
+            </div>
+            <p className="mt-2 font-semibold">Live HD Video Visit</p>
+            <p className="text-xs text-[#0C1B48]/70">Face-to-face doctor consultation at your chosen slot.</p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setVisitType('async_express')}
+            className="rounded-2xl border p-4 text-left transition-all"
+            style={{
+              backgroundColor: visitType === 'async_express' ? C.lemon : '#FFFFFF',
+              borderColor: visitType === 'async_express' ? C.navy : 'rgba(12,27,72,0.12)',
+            }}
+          >
+            <div className="flex items-center justify-between">
+              <MessageSquare className="h-5 w-5" />
+              <span className="text-2xl font-light" style={{ fontFamily: SERIF }}>${asyncFee}</span>
+            </div>
+            <p className="mt-2 font-semibold">Express Async Consult</p>
+            <p className="text-xs text-[#0C1B48]/70">No video needed — send your symptoms &amp; documents directly to the doctor.</p>
+          </button>
+        </div>
+
+        {visitType === 'live_video' && (
+          <Card>
+            <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-[#0C1B48]/55">Select appointment slot ({tz})</p>
+            {slotsLoading ? (
+              <Spinner label="Loading available times" />
+            ) : slots.length ? (
+              <div className="grid max-h-40 grid-cols-2 gap-2 overflow-y-auto sm:grid-cols-3">
+                {slots.slice(0, 18).map((s) => {
+                  const on = s.iso === slotIso;
+                  return (
+                    <button
+                      key={s.iso}
+                      type="button"
+                      onClick={() => setSlotIso(s.iso)}
+                      className="rounded-xl border px-3 py-2 text-xs font-semibold transition-colors"
+                      style={{
+                        backgroundColor: on ? C.navy : '#EEF4FC',
+                        color: on ? C.frost : C.navy,
+                        borderColor: on ? C.navy : 'rgba(12,27,72,0.12)',
+                      }}
+                    >
+                      {s.label}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-sm text-[#0C1B48]/60">No open video slots found. You can switch to Express Async Consult.</p>
+            )}
+          </Card>
+        )}
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="Health condition">
+            <Select value={condition} onChange={(e) => setCondition(e.target.value)}>
+              {meta.allowed_conditions.map((c) => <option key={c}>{c}</option>)}
+            </Select>
+          </Field>
+          <Field label="Describe your symptoms / health details" className="sm:col-span-2" hint="Sent directly to your licensed doctor. Emergency symptoms automatically trigger 911 / 988 safety guidance.">
+            <Textarea
+              value={complaint}
+              onChange={(e) => setComplaint(e.target.value)}
+              placeholder="e.g., Sore throat and mild cough since Monday, no fever..."
+              required
+            />
+          </Field>
+          <Field label="Payment method" className="sm:col-span-2">
+            <Select value={payment} onChange={(e) => setPayment(e.target.value)}>
+              <option value="stripe_card">Credit or debit card (${fee})</option>
+              <option value="hsa_fsa">HSA / FSA card (${fee})</option>
+              <option value="insurance_copay">Verified health insurance copay</option>
+            </Select>
+          </Field>
+        </div>
+
+        <div className="rounded-2xl border border-[#0C1B48]/12 bg-white p-4">
+          <p className="text-xs font-semibold uppercase tracking-wider text-[#0C1B48]/55">Attach medical document (optional — visible to your doctor)</p>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <Field label="Document type">
+              <Select value={docType} onChange={(e) => setDocType(e.target.value)}>
+                {DOC_TYPES.map((dt) => <option key={dt}>{dt}</option>)}
               </Select>
             </Field>
-            <Field label="Specialty"><Select value={specialty} onChange={(e) => setSpecialty(e.target.value)} disabled={!specialties.length}><option value="">Any specialty</option>{specialties.map((s) => <option key={s}>{s}</option>)}</Select></Field>
-            <Field label="Language"><Select value={language} onChange={(e) => setLanguage(e.target.value)}><option value="">Any language</option>{meta.supported_languages.map((l) => <option key={l}>{l}</option>)}</Select></Field>
-            <Field label="Show times in" className="sm:col-span-2"><Select value={tz} onChange={(e) => setTz(e.target.value)}>{tzs.map((z) => <option key={z}>{z}</option>)}</Select></Field>
+            <Field label="Document title">
+              <Input value={docTitle} onChange={(e) => setDocTitle(e.target.value)} placeholder="e.g., Chest X-Ray or Old Rx" />
+            </Field>
           </div>
-        </Card>
-
-        {!stateCode ? <Empty icon={MapPin} title="Pick your state to begin" body="Doctors must be licensed in the state where you are during the visit." /> : null}
-        {stateCode && loading ? <Spinner label="Finding doctors" /> : null}
-        <Notice tone="error">{err}</Notice>
-        {stateCode && !loading && !err && !shown.length ? <Empty icon={Search} title="No doctors match yet" body="Try another language or specialty, or check back as more doctors are verified." /> : null}
-
-        <div className="space-y-3">
-          {shown.map((d, i) => {
-            const on = doc && dId(doc) === dId(d);
-            const nm = nameOf(d);
-            const langs = Array.isArray(d.languages) ? d.languages : [];
-            return (
-              <motion.button
-                key={dId(d) ?? i}
-                type="button"
-                initial={{ opacity: 0, y: 24 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: Math.min(i, 8) * 0.06, duration: 0.6, ease: EASE }}
-                whileHover={{ y: -4 }}
-                onClick={() => { setDoc(d); setDone(null); setBookErr(''); }}
-                aria-pressed={on}
-                className="flex w-full items-center gap-4 rounded-[1.5rem] border p-4 text-left transition-colors sm:p-5"
-                style={{ backgroundColor: on ? C.navy : '#fff', color: on ? C.frost : C.navy, borderColor: on ? C.navy : 'rgba(12,27,72,0.1)', boxShadow: on ? '0 24px 50px -28px rgba(12,27,72,0.7)' : '0 14px 40px -30px rgba(12,27,72,0.35)' }}
-              >
-                <span className="grid h-14 w-14 shrink-0 place-items-center rounded-2xl text-lg font-semibold" style={{ background: 'linear-gradient(135deg,#62A7EA,#F2EA1E)', color: C.navy, fontFamily: SERIF }}>{initials(nm)}</span>
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[1.1rem]" style={{ fontFamily: SERIF }}>{nm}</span>
-                  <span className="block truncate text-sm opacity-65">{d.specialty || 'General care'}</span>
-                  <span className="mt-2 flex flex-wrap gap-1.5">
-                    {langs.slice(0, 4).map((l) => <Chip key={l} tone={on ? 'onDark' : 'soft'}>{l}</Chip>)}
-                    <Chip tone={on ? 'onDark' : 'glacier'}><ShieldCheck className="h-3 w-3" /> Licensed in {stateCode}</Chip>
-                  </span>
-                </span>
-                <span className="hidden text-right sm:block"><span className="block text-xs opacity-60">from</span><span className="block text-2xl" style={{ fontFamily: SERIF }}>${d.async_express_fee_usd ?? d.async_fee_usd ?? meta.default_async_express_fee_usd}</span></span>
-              </motion.button>
-            );
-          })}
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".pdf,image/*"
+            className="hidden"
+            onChange={(e) => setDocFile(e.target.files?.[0] || null)}
+          />
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Btn size="sm" variant="ghost" onClick={() => fileRef.current?.click()}>
+              <Upload className="h-4 w-4" /> {docFile ? docFile.name.slice(0, 28) : 'Attach PDF / X-Ray / Photo'}
+            </Btn>
+            {docFile ? <Btn size="sm" variant="ghost" onClick={() => { setDocFile(null); if (fileRef.current) fileRef.current.value = ''; }}>Remove</Btn> : null}
+          </div>
         </div>
-      </div>
 
-      <div className="lg:sticky lg:top-8 lg:self-start">
-        <AnimatePresence mode="wait">
-          {done ? (
-            <motion.div key="done" initial={{ opacity: 0, scale: 0.94 }} animate={{ opacity: 1, scale: 1 }} transition={{ duration: 0.6, ease: EASE }} className="rounded-[1.75rem] p-8" style={{ backgroundColor: C.navy, color: C.frost }}>
-              <motion.div initial={{ scale: 0 }} animate={{ scale: 1 }} transition={{ type: 'spring', delay: 0.2 }} className="grid h-14 w-14 place-items-center rounded-full" style={{ backgroundColor: C.lemon, color: C.navy }}><Check className="h-7 w-7" strokeWidth={3} /></motion.div>
-              <h3 className="mt-5 text-[2rem] font-light leading-tight" style={{ fontFamily: SERIF }}>You are booked.</h3>
-              <p className="mt-3 text-[0.95rem] leading-relaxed opacity-75">{vt === 'live_video' && done.at ? `Your visit with ${nameOf(doc)} is on ${fmtWhen(done.at, tz)}.` : `Your express consult with ${nameOf(doc)} has started. Message them from My visits.`}</p>
-              <Btn variant="lemon" size="lg" className="mt-6" onClick={() => onBooked(done.id)}>Go to my visits</Btn>
-            </motion.div>
-          ) : !doc ? (
-            <motion.div key="none" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-              <Empty icon={CalendarClock} title="Pick a doctor" body="Your visit type, time, and payment appear here." />
-            </motion.div>
-          ) : (
-            <motion.form key={String(dId(doc))} onSubmit={submit} initial={{ opacity: 0, x: 30 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }} transition={{ duration: 0.5, ease: EASE }}>
-              <Card className="space-y-5">
-                <div>
-                  <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#0C1B48]/45">Booking with</p>
-                  <p className="text-[1.5rem] font-light leading-tight" style={{ fontFamily: SERIF }}>{nameOf(doc)}</p>
-                </div>
+        <Notice tone="error">{err}</Notice>
 
-                <div className="grid grid-cols-2 gap-3">
-                  {[['live_video', 'Live HD video', live$, Video], ['async_express', 'Async express, no video', async$, Languages]].map(([v, label, fee, Ico]) => {
-                    const on = vt === v;
-                    return (
-                      <motion.button key={v} type="button" whileHover={{ y: -3 }} whileTap={{ scale: 0.97 }} onClick={() => setVt(v)} aria-pressed={on} className="rounded-2xl border p-4 text-left transition-colors" style={{ backgroundColor: on ? C.lemon : '#fff', borderColor: on ? C.lemon : 'rgba(12,27,72,0.15)' }}>
-                        <Ico className="h-5 w-5" />
-                        <span className="mt-3 block text-sm font-semibold leading-tight">{label}</span>
-                        <span className="mt-1 block text-[1.8rem] font-light leading-none" style={{ fontFamily: SERIF }}>${fee}</span>
-                      </motion.button>
-                    );
-                  })}
-                </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#0C1B48]/10 pt-4">
+          <div>
+            <p className="text-xs text-[#0C1B48]/55">Estimated visit fee</p>
+            <p className="text-2xl font-light" style={{ fontFamily: SERIF }}>${fee}.00</p>
+          </div>
+          <div className="flex gap-2">
+            <Btn variant="ghost" onClick={onClose}>Cancel</Btn>
+            <Btn type="submit" variant="primary" size="lg" loading={busy}>Confirm and book visit</Btn>
+          </div>
+        </div>
+      </form>
+    </Modal>
+  );
+}
 
-                {vt === 'live_video' ? (
-                  <div><span className="mb-2 block text-[0.78rem] font-semibold tracking-wide text-[#0C1B48]/70">Pick a time ({tz.replace('America/', '').replace('Pacific/', '').replace('_', ' ')})</span><SlotPicker slots={slots} value={slot} onChange={setSlot} loading={slotsLoading} /></div>
-                ) : (
-                  <Notice tone="info">No appointment time needed. Write in your language and your doctor replies in the chat.</Notice>
-                )}
+/* ----------------------------------------------- FIND A DOCTOR TAB */
 
-                <Field label="Condition"><Select value={form.condition} onChange={(e) => setForm({ ...form, condition: e.target.value })}>{meta.allowed_conditions.map((c) => <option key={c}>{c}</option>)}</Select></Field>
-                <Field label="What is the main problem?" hint="Emergency signs stop the booking and point you to 911 or 988."><Textarea value={form.chief_complaint} onChange={(e) => setForm({ ...form, chief_complaint: e.target.value })} required placeholder="Sore throat since Monday, no fever" /></Field>
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <Field label="Visit language"><Select value={form.language} onChange={(e) => setForm({ ...form, language: e.target.value })}>{meta.supported_languages.map((l) => <option key={l}>{l}</option>)}</Select></Field>
-                  <Field label="Payment"><Select value={form.payment_method} onChange={(e) => setForm({ ...form, payment_method: e.target.value })}><option value="stripe_card">Credit or debit card</option><option value="hsa_fsa">HSA / FSA</option><option value="insurance_copay">Insurance copay</option></Select></Field>
-                </div>
+function BookTab({ onBooked }) {
+  const { meta } = useAuth();
+  const [stateCode, setStateCode] = useState('TX');
+  const [specialty, setSpecialty] = useState('');
+  const [lang, setLang] = useState('');
+  const [tz, setTz] = useState('America/Chicago');
+  const [docs, setDocs] = useState(null);
+  const [err, setErr] = useState('');
+  const [bookingDoc, setBookingDoc] = useState(null);
+  const [retellOpen, setRetellOpen] = useState(false);
 
-                <Notice tone="error">{bookErr}</Notice>
-                <div className="flex items-center justify-between rounded-2xl bg-[#0C1B48]/5 px-4 py-3">
-                  <span className="text-sm text-[#0C1B48]/65">Total today</span>
-                  <span className="text-[1.8rem] font-light" style={{ fontFamily: SERIF }}>$<LiveNumber value={Number(price) || 0} /></span>
-                </div>
-                <Btn type="submit" variant="primary" size="lg" loading={busy} className="w-full">{vt === 'live_video' ? 'Confirm and book' : 'Start express consult'}</Btn>
-              </Card>
-            </motion.form>
-          )}
-        </AnimatePresence>
-      </div>
+  useEffect(() => {
+    apiFetch('/patients/me')
+      .then((d) => {
+        const p = d?.patient || d?.profile || d || {};
+        if (p.home_state) setStateCode(p.home_state);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!stateCode) return;
+    setDocs(null); setErr('');
+    const qs = new URLSearchParams({ state: stateCode });
+    if (specialty) qs.set('specialty', specialty);
+    if (lang) qs.set('language', lang);
+    apiFetch(`/doctors/discover?${qs.toString()}`)
+      .then((d) => setDocs(pickList(d, ['doctors'])))
+      .catch((e) => { setErr(errText(e)); setDocs([]); });
+  }, [stateCode, specialty, lang]);
+
+  const specialties = useMemo(() => {
+    const base = new Set(['Family Medicine & Urgent Care', 'Internal Medicine & Dermatology', 'Urgent Care & Allergies']);
+    (docs || []).forEach((d) => { if (d.specialty) base.add(d.specialty); });
+    return Array.from(base);
+  }, [docs]);
+
+  return (
+    <div className="space-y-6">
+      {/* Filter bar + Retell AI quick call action */}
+      <Card>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-[1.35rem] font-light" style={{ fontFamily: SERIF }}>Filter verified doctors</h3>
+            <p className="text-sm text-[#0C1B48]/60">Only Admin-approved physicians licensed in your selected state are displayed.</p>
+          </div>
+          <Btn variant="lemon" size="sm" onClick={() => setRetellOpen(true)}>
+            <PhoneCall className="h-4 w-4" /> Call Clinic Reception
+          </Btn>
+        </div>
+
+        <div className="grid gap-4 sm:grid-cols-3">
+          <Field label="Your US state (required)">
+            <Select value={stateCode} onChange={(e) => setStateCode(e.target.value)}>
+              {meta.us_states.map((s) => <option key={s.code} value={s.code}>{s.name} ({s.code})</option>)}
+            </Select>
+          </Field>
+          <Field label="Specialty">
+            <Select value={specialty} onChange={(e) => setSpecialty(e.target.value)}>
+              <option value="">All specialties</option>
+              {specialties.map((s) => <option key={s} value={s}>{s}</option>)}
+            </Select>
+          </Field>
+          <Field label="Display timezone">
+            <Select value={tz} onChange={(e) => setTz(e.target.value)}>
+              {meta.us_timezones.map((z) => <option key={z} value={z}>{z}</option>)}
+            </Select>
+          </Field>
+        </div>
+      </Card>
+
+      <Notice tone="error">{err}</Notice>
+
+      {/* Full-width Doctors Table — zero empty wasted space */}
+      <Card>
+        <SectionHead
+          title={`Available doctors in ${stateCode}`}
+          sub={docs ? `${docs.length} licensed doctor${docs.length === 1 ? '' : 's'} matched your filter.` : 'Searching licensed physicians...'}
+          right={<Chip tone="glacier">State-verified</Chip>}
+        />
+
+        {docs === null ? (
+          <Spinner label="Loading licensed doctors" />
+        ) : docs.length === 0 ? (
+          <Empty
+            icon={Stethoscope}
+            title={`No doctors currently licensed in ${stateCode}`}
+            body="Try selecting Texas (TX), California (CA), New York (NY), Florida (FL), or Illinois (IL), or clear the specialty/language filter."
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[780px] border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-[#0C1B48]/12 text-[0.72rem] font-semibold uppercase tracking-[0.12em] text-[#0C1B48]/55">
+                  <th className="py-3 pr-3">S.No</th>
+                  <th className="py-3 pr-4">Doctor</th>
+                  <th className="py-3 pr-4">Specialty</th>
+                  <th className="py-3 pr-4">Licensed States</th>
+                  <th className="py-3 pr-4">Languages</th>
+                  <th className="py-3 pr-4">Video Visit</th>
+                  <th className="py-3 pr-4">Express Chat</th>
+                  <th className="py-3 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#0C1B48]/8">
+                {docs.map((d, idx) => {
+                  const states = d.approved_states || d.licensed_states || [stateCode];
+                  const langs = Array.isArray(d.languages_spoken) ? d.languages_spoken : ['English'];
+                  const vFee = Number(d.live_video_fee_usd ?? 69);
+                  const aFee = Number(d.async_express_fee_usd ?? 29);
+                  return (
+                    <tr key={dId(d)} className="transition-colors hover:bg-[#EEF4FC]/70">
+                      <td className="py-4 pr-3 font-semibold text-[#0C1B48]/55">{idx + 1}</td>
+                      <td className="py-4 pr-4">
+                        <p className="font-semibold text-[#0C1B48]">{nameOf(d)}</p>
+                        {d.npi_number ? <p className="text-xs text-[#0C1B48]/50">NPI: {d.npi_number}</p> : null}
+                      </td>
+                      <td className="py-4 pr-4 text-[#0C1B48]/80">{d.specialty || 'General Telemedicine'}</td>
+                      <td className="py-4 pr-4">
+                        <div className="flex flex-wrap gap-1">
+                          {states.slice(0, 5).map((st) => (
+                            <Chip key={st} tone={st === stateCode ? 'navy' : 'soft'}>{st}</Chip>
+                          ))}
+                        </div>
+                      </td>
+                      <td className="py-4 pr-4 text-xs text-[#0C1B48]/75">English</td>
+                      <td className="py-4 pr-4 font-semibold">${vFee}</td>
+                      <td className="py-4 pr-4 font-semibold">${aFee}</td>
+                      <td className="py-4 text-right">
+                        <Btn size="sm" variant="primary" onClick={() => setBookingDoc(d)}>
+                          Book Visit
+                        </Btn>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <BookingModal
+        doctor={bookingDoc}
+        stateCode={stateCode}
+        tz={tz}
+        onClose={() => setBookingDoc(null)}
+        onBooked={(id) => { setBookingDoc(null); onBooked(id); }}
+      />
+      <RetellCallModal open={retellOpen} onClose={() => setRetellOpen(false)} defaultState={stateCode} tz={tz} onBooked={(id) => { setRetellOpen(false); onBooked(id); }} />
     </div>
   );
 }
 
-/* -------------------------------------------------------------- VISITS */
+/* ------------------------------------------- VISIT DETAILS MODAL */
 
-function WaitingRoom({ id }) {
+function WaitingRoomInline({ id }) {
   const { meta } = useAuth();
   const [st, setSt] = useState(null);
-  const [err, setErr] = useState('');
-  const [target, setTarget] = useState(null);
-  const [now, setNow] = useState(Date.now());
-  const [phys, setPhys] = useState('');
-  const [ok, setOk] = useState(false);
+  const [stateCode, setStateCode] = useState('TX');
+  const [room, setRoom] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [joining, setJoining] = useState(false);
+  const [err, setErr] = useState('');
 
   const load = useCallback(async () => {
-    try {
-      const d = await apiFetch(`/appointments/${id}/waiting-room/status`);
-      setSt(d);
-      const secs = d && (d.seconds_remaining ?? d.remaining_seconds ?? d.checkin_seconds_remaining ?? (d.minutes_remaining != null ? d.minutes_remaining * 60 : null));
-      if (secs != null) setTarget(Date.now() + secs * 1000);
-      else if (d && (d.checkin_deadline || d.deadline)) { const t = Date.parse(d.checkin_deadline || d.deadline); if (!Number.isNaN(t)) setTarget(t); }
-      setErr('');
-    } catch (e) { setErr(errText(e)); }
+    try { setSt(await apiFetch(`/appointments/${id}/waiting-room/status`)); } catch (e) { setErr(errText(e)); }
   }, [id]);
 
-  useEffect(() => { load(); const t = setInterval(load, 20000); return () => clearInterval(t); }, [load]);
-  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
-
-  const status = String((st && (st.status ?? st.state)) || '').toLowerCase();
-  const noShow = !!st && (st.no_show === true || status.includes('no_show') || status.includes('no-show'));
-  const unlocked = !!st && (st.can_join === true || st.join_unlocked === true || st.video_unlocked === true || st.unlocked === true || st.video_room_unlocked === true);
-  const checkedIn = !!st && (st.checked_in === true || status.includes('checked'));
-  const secs = target ? Math.max(0, Math.round((target - now) / 1000)) : 900;
-  const expired = !!target && secs === 0;
-  useEffect(() => { if (expired && !noShow) load(); }, [expired, noShow, load]);
+  useEffect(() => { load(); }, [load]);
 
   const checkIn = async () => {
     setBusy(true); setErr('');
     try {
       const fd = new FormData();
-      fd.append('confirmed_physical_state', phys);
+      fd.append('confirmed_physical_state', stateCode);
       await apiFetch(`/appointments/${id}/waiting-room/check-in`, { method: 'POST', body: fd });
       await load();
+      const r = await apiFetch(`/appointments/${id}/video-room`);
+      setRoom(r);
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };
 
-  const join = async () => {
-    setJoining(true); setErr('');
-    try {
-      const d = await apiFetch(`/appointments/${id}/video-room`);
-      const url = d && (d.video_room_url ?? d.url ?? d.join_url ?? d.room_url);
-      if (url) window.open(url, '_blank', 'noopener'); else setErr('The video room link is not available yet.');
-    } catch (e) { setErr(errText(e)); } finally { setJoining(false); }
+  const openRoom = async () => {
+    setBusy(true); setErr('');
+    try { setRoom(await apiFetch(`/appointments/${id}/video-room`)); } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };
 
-  if (!st && !err) return <Spinner label="Opening the waiting room" />;
-  const R = 54; const circ = 2 * Math.PI * R;
-  const waived = !!st && (st.medicaid_waiver || st.medicaid_no_show_waiver || st.no_show_fee_waived || st.medicaid_no_show_exempt || st.waived);
-
-  if (noShow) {
-    return (
-      <div className="space-y-3">
-        <Notice tone="error"><strong>Marked as a no-show.</strong> The 15-minute check-in window ended before you confirmed.</Notice>
-        <div className="flex flex-wrap gap-2">
-          <Chip tone="coral">insurance_claim_eligible = {String(st && st.insurance_claim_eligible === undefined ? false : st.insurance_claim_eligible)}</Chip>
-          {waived ? <Chip tone="glacier"><Check className="h-3 w-3" /> Medicaid $0 no-show waiver applied</Chip> : null}
+  return (
+    <Card>
+      <SectionHead title="Live video waiting room" sub="Confirm your current US state to check in and join the HD video call." />
+      <Notice tone="error">{err}</Notice>
+      {st && (
+        <div className="mb-4 flex flex-wrap gap-2">
+          <Chip tone="glacier">Status: {humanize(st.status || 'scheduled')}</Chip>
+          {st.remaining_grace_minutes != null ? <Chip tone="lemon">Grace window: {st.remaining_grace_minutes} min left</Chip> : null}
+          {st.noshow_fee_waived_reason ? <Chip tone="navy">{st.noshow_fee_waived_reason}</Chip> : null}
         </div>
+      )}
+      <div className="flex flex-wrap items-end gap-3">
+        <Field label="Confirm physical US state" className="min-w-[200px]">
+          <Select value={stateCode} onChange={(e) => setStateCode(e.target.value)}>
+            {meta.us_states.map((s) => <option key={s.code} value={s.code}>{s.name}</option>)}
+          </Select>
+        </Field>
+        <Btn variant="primary" loading={busy} onClick={checkIn}>Check in</Btn>
+        <Btn variant="glacier" loading={busy} onClick={openRoom}><Video className="h-4 w-4" /> Get video room link</Btn>
       </div>
-    );
-  }
-
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-5">
-        <div className="relative h-32 w-32 shrink-0">
-          <svg viewBox="0 0 120 120" className="h-full w-full -rotate-90" aria-hidden="true">
-            <circle cx="60" cy="60" r={R} fill="none" stroke="rgba(12,27,72,0.1)" strokeWidth="7" />
-            <circle cx="60" cy="60" r={R} fill="none" stroke={secs <= 120 ? C.coral : C.glacier} strokeWidth="7" strokeLinecap="round" strokeDasharray={circ} strokeDashoffset={circ * (1 - Math.min(1, secs / 900))} style={{ transition: 'stroke-dashoffset 1s linear' }} />
-          </svg>
-          <div className="absolute inset-0 grid place-items-center text-center">
-            <span><span className="block text-[1.9rem] font-light leading-none tabular-nums" style={{ fontFamily: SERIF }}>{String(Math.floor(secs / 60)).padStart(2, '0')}:{String(secs % 60).padStart(2, '0')}</span><span className="text-[0.65rem] uppercase tracking-wider text-[#0C1B48]/50">to check in</span></span>
-          </div>
+      {room && (room.video_room_url || room.join_url) && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-[#0C1B48] p-4 text-[#EEF4FC]">
+          <p className="text-sm">Your secure Jitsi HD video room is ready.</p>
+          <a
+            href={room.video_room_url || room.join_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-2 rounded-full bg-[#F2EA1E] px-4 py-2 text-sm font-semibold text-[#0C1B48]"
+          >
+            <Video className="h-4 w-4" /> Open Video Call
+          </a>
         </div>
-        <div className="min-w-0 flex-1">
-          {checkedIn ? <Chip tone="glacier"><Check className="h-3 w-3" /> You are checked in</Chip> : <Chip tone="lemon"><Clock className="h-3 w-3" /> Check in within 15 minutes</Chip>}
-          <p className="mt-2 text-sm text-[#0C1B48]/65">{unlocked ? 'Your doctor is ready. Join when you are.' : checkedIn ? 'Waiting for your doctor to open the room.' : 'Confirm where you are physically so your doctor is licensed to treat you.'}</p>
-        </div>
-      </div>
-
-      {!checkedIn ? (
-        <div className="space-y-3 rounded-2xl bg-[#0C1B48]/5 p-4">
-          <Field label="I am physically in this state right now"><Select value={phys} onChange={(e) => setPhys(e.target.value)}><option value="">Select state</option>{meta.us_states.map((s) => <option key={s.code} value={s.code}>{s.name}</option>)}</Select></Field>
-          <label className="flex cursor-pointer items-start gap-3 text-sm"><input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} className="mt-1 h-4 w-4 accent-[#0C1B48]" /> I confirm I am in the state selected above and ready for my visit.</label>
-          <Btn variant="primary" loading={busy} disabled={!phys || !ok} onClick={checkIn}>Check in to waiting room</Btn>
-        </div>
-      ) : null}
-
-      {unlocked ? (
-        <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
-          <Btn variant="lemon" size="lg" loading={joining} onClick={join}><Video className="h-5 w-5" /> Join video visit</Btn>
-          {st && st.insurance_claim_eligible === false ? <p className="mt-2 text-xs text-[#0C1B48]/55">insurance_claim_eligible = false</p> : null}
-        </motion.div>
-      ) : null}
-      <Notice tone="error">{err}</Notice>
-    </div>
+      )}
+    </Card>
   );
 }
 
-function RxList({ id }) {
-  const [rx, setRx] = useState(null);
-  const [err, setErr] = useState('');
-  const [busyId, setBusyId] = useState(null);
-  useEffect(() => { apiFetch(`/appointments/${id}/prescriptions`).then((d) => setRx(pickList(d, ['prescriptions']))).catch((e) => { setErr(errText(e)); setRx([]); }); }, [id]);
-  const pdf = async (r) => {
-    const rid = r.id ?? r.rx_id ?? r.prescription_id;
-    setBusyId(rid); setErr('');
-    try { saveBlob(await apiFetch(`/appointments/${id}/prescriptions/${rid}/pdf`, { responseType: 'blob' }), `eRx-${rid}.pdf`); } catch (e) { setErr(errText(e)); } finally { setBusyId(null); }
-  };
-  if (rx == null) return <Spinner label="Loading prescriptions" />;
-  return (
-    <div className="space-y-3">
-      <Notice tone="error">{err}</Notice>
-      {!rx.length ? <Empty icon={Pill} title="No signed prescriptions yet" body="They appear here after your doctor reviews and signs them." /> : null}
-      {rx.map((r, i) => {
-        const rid = r.id ?? r.rx_id ?? r.prescription_id ?? i;
-        return (
-          <div key={rid} className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#0C1B48]/10 bg-white p-4">
-            <div className="flex min-w-0 items-center gap-3">
-              <span className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-[#F2EA1E]/60"><Pill className="h-5 w-5" /></span>
-              <div className="min-w-0">
-                <p className="truncate font-semibold">{r.medication ?? r.drug_name ?? r.medication_name ?? r.name ?? 'Prescription'}</p>
-                <p className="truncate text-sm text-[#0C1B48]/60">{r.sig ?? r.directions ?? r.instructions ?? r.dosage ?? ''}</p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2"><Chip tone="glacier"><ShieldCheck className="h-3 w-3" /> {r.status || 'Signed'}</Chip><Btn size="sm" variant="ghost" loading={busyId === rid} onClick={() => pdf(r)}><Download className="h-4 w-4" /> eRx PDF</Btn></div>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function Records({ id }) {
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState('');
-  const [err, setErr] = useState('');
-  const go = async () => {
-    setBusy(true); setErr(''); setMsg('');
-    try {
-      const d = await apiFetch(`/appointments/${id}/fhir-export`);
-      saveBlob(new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' }), `fhir-r4-${id}.json`);
-      setMsg(`Downloaded${d && Array.isArray(d.entry) ? ` (${d.entry.length} resources)` : ''}.`);
-    } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
-  };
-  return (
-    <div className="space-y-3">
-      <p className="text-sm text-[#0C1B48]/65">Download this visit as an HL7 FHIR R4 JSON file to share with another provider or app.</p>
-      <Btn variant="primary" loading={busy} onClick={go}><FileText className="h-4 w-4" /> Export FHIR R4 JSON</Btn>
-      <Notice tone="ok">{msg}</Notice>
-      <Notice tone="error">{err}</Notice>
-    </div>
-  );
-}
-
-function Chat({ id }) {
-  const { user, meta } = useAuth();
+function DirectChatInline({ id }) {
+  const { setRedFlagAlert } = useAuth();
   const [msgs, setMsgs] = useState(null);
   const [text, setText] = useState('');
-  const [lang, setLang] = useState('English');
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  const box = useRef(null);
-  const fileRef = useRef(null);
+  const fRef = useRef(null);
 
   const load = useCallback(async () => {
-    try { setMsgs(pickList(await apiFetch(`/appointments/${id}/messages`), ['messages'])); } catch (e) { setErr(errText(e)); setMsgs((m) => m || []); }
+    try { setMsgs(pickList(await apiFetch(`/appointments/${id}/messages`), ['messages'])); } catch (e) { setErr(errText(e)); setMsgs([]); }
   }, [id]);
-  useEffect(() => { load(); const t = setInterval(load, 12000); return () => clearInterval(t); }, [load]);
-  useEffect(() => { if (box.current) box.current.scrollTop = box.current.scrollHeight; }, [msgs && msgs.length]);
+  useEffect(() => { load(); }, [load]);
 
   const send = async (e) => {
     e.preventDefault();
@@ -472,296 +1016,489 @@ function Chat({ id }) {
     setBusy(true); setErr('');
     try {
       const fd = new FormData();
-      fd.append('text', text.trim() || '(Photo attached)');
-      if (lang) fd.append('language', lang);
+      fd.append('text', text.trim() || 'Attached a file');
       if (file) fd.append('photo', file);
       await apiFetch(`/appointments/${id}/messages`, { method: 'POST', body: fd });
-      setText(''); setFile(null); if (fileRef.current) fileRef.current.value = '';
-      await load();
-    } catch (e2) { setErr(errText(e2)); } finally { setBusy(false); }
+      setText(''); setFile(null); if (fRef.current) fRef.current.value = '';
+      load();
+    } catch (e2) {
+      if (e2 instanceof ApiError && e2.detail && e2.detail.red_flag) setRedFlagAlert(e2.detail.red_flag);
+      setErr(errText(e2));
+    } finally { setBusy(false); }
   };
 
-  if (msgs == null) return <Spinner label="Opening chat" />;
   return (
-    <div className="space-y-3">
-      <div ref={box} className="max-h-[22rem] space-y-3 overflow-y-auto rounded-2xl bg-[#0C1B48]/5 p-4" data-lenis-prevent>
-        {!msgs.length ? <p className="py-6 text-center text-sm text-[#0C1B48]/55">No messages yet. Write to your doctor in any of our five languages.</p> : null}
-        {msgs.map((m, i) => {
-          const mine = m.sender_role === 'patient' || m.role === 'patient' || m.from === 'patient' || m.is_mine === true || (m.sender_id != null && user && m.sender_id === user.id);
-          const body = m.body ?? m.content ?? m.message ?? m.text;
-          const tr = m.translated_body ?? m.translation ?? m.body_translated ?? m.text_translated;
-          const en = m.english_brief ?? m.body_english;
-          const att = m.attachment_url ?? m.photo_url ?? m.image_url ?? m.has_attachment;
+    <Card>
+      <SectionHead title="Direct messages with your doctor" sub="Your messages are delivered straight to your doctor." />
+      <Notice tone="error">{err}</Notice>
+      <div className="mb-4 max-h-60 space-y-2.5 overflow-y-auto pr-1">
+        {msgs === null ? <Spinner label="Loading messages" /> : msgs.length === 0 ? (
+          <p className="text-sm text-[#0C1B48]/55">No messages yet. Write a message to your doctor below.</p>
+        ) : msgs.map((m, i) => {
+          const isDoc = m.sender_role === 'doctor';
           return (
-            <motion.div key={m.id ?? i} initial={{ opacity: 0, y: 12, scale: 0.97 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={{ duration: 0.4, ease: EASE }} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
-              <div className="max-w-[85%] rounded-2xl px-4 py-3 text-[0.93rem] leading-snug" style={{ backgroundColor: mine ? C.navy : '#fff', color: mine ? C.frost : C.navy, borderBottomRightRadius: mine ? 6 : undefined, borderBottomLeftRadius: mine ? undefined : 6 }}>
-                <p>{body}</p>
-                {tr ? <p className="mt-1.5 border-t pt-1.5 text-sm opacity-80" style={{ borderColor: 'rgba(98,167,234,0.4)' }}>{tr}</p> : null}
-                {en ? <p className="mt-1.5 text-xs opacity-60">English brief: {en}</p> : null}
-                {att ? <p className="mt-1.5 inline-flex items-center gap-1 text-xs opacity-70"><Paperclip className="h-3 w-3" /> Photo attached</p> : null}
-                <p className="mt-1 text-[0.65rem] opacity-50">{fmtWhen(m.created_at ?? m.sent_at, undefined, { weekday: undefined })}</p>
-              </div>
-            </motion.div>
+            <div key={m.id || i} className={`rounded-2xl p-3.5 text-sm ${isDoc ? 'mr-6 bg-[#62A7EA]/15' : 'ml-6 bg-[#0C1B48] text-[#EEF4FC]'}`}>
+              <p className={`text-[0.68rem] font-semibold uppercase tracking-wider ${isDoc ? 'text-[#1E4FA8]' : 'text-[#F2EA1E]'}`}>
+                {isDoc ? 'Doctor' : 'You'}
+              </p>
+              <p className="mt-1 leading-relaxed">{m.original_text}</p>
+              {m.attachment_original_name ? <p className="mt-1 text-xs opacity-75">Attachment: {m.attachment_original_name}</p> : null}
+            </div>
           );
         })}
       </div>
       <form onSubmit={send} className="space-y-2">
-        <Textarea value={text} onChange={(e) => setText(e.target.value)} placeholder="Write to your doctor..." className="min-h-[5rem]" />
-        <div className="flex flex-wrap items-center gap-2">
-          <Select value={lang} onChange={(e) => setLang(e.target.value)} className="!w-auto !py-2 !text-sm" aria-label="Message language">{meta.supported_languages.map((l) => <option key={l}>{l}</option>)}</Select>
-          <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e) => setFile(e.target.files && e.target.files[0] ? e.target.files[0] : null)} />
-          <Btn variant="ghost" size="sm" onClick={() => fileRef.current && fileRef.current.click()}><Paperclip className="h-4 w-4" /> {file ? file.name.slice(0, 18) : 'Add photo'}</Btn>
-          <Btn type="submit" variant="primary" size="sm" loading={busy} className="ml-auto"><Send className="h-4 w-4" /> Send</Btn>
+        <div className="flex flex-wrap gap-2">
+          <Input value={text} onChange={(e) => setText(e.target.value)} placeholder="Type a message for your doctor..." className="flex-1" />
+          <input ref={fRef} type="file" accept=".pdf,image/*" className="hidden" onChange={(e) => setFile(e.target.files?.[0] || null)} />
+          <Btn size="sm" variant="ghost" onClick={() => fRef.current?.click()}><Upload className="h-4 w-4" /> {file ? file.name.slice(0, 14) : 'Attach'}</Btn>
+          <Btn type="submit" size="sm" variant="primary" loading={busy}><Send className="h-4 w-4" /> Send</Btn>
         </div>
       </form>
-      <Notice tone="error">{err}</Notice>
-    </div>
-  );
-}
-
-const apptId = (a) => a.appointment_id ?? a.id;
-const apptWhen = (a) => a.scheduled_start ?? a.scheduled_at ?? a.start_time ?? a.starts_at ?? a.slot_start;
-const apptType = (a) => String(a.visit_type ?? a.appointment_type ?? a.consult_type ?? a.type ?? '');
-const statusTone = (s) => { const t = String(s || '').toLowerCase(); return t.includes('no_show') || t.includes('cancel') ? 'coral' : t.includes('complet') || t.includes('sign') ? 'glacier' : 'lemon'; };
-
-function Visit({ a, open, onToggle }) {
-  const id = apptId(a);
-  const async_ = apptType(a).includes('async');
-  const [sec, setSec] = useState(async_ ? 'chat' : 'room');
-  const doc = a.doctor_name ?? (a.doctor && nameOf(a.doctor)) ?? 'Your doctor';
-  const when = apptWhen(a);
-  const opts = [...(async_ ? [] : [{ value: 'room', label: 'Waiting room' }]), { value: 'chat', label: 'Chat' }, { value: 'rx', label: 'Prescriptions' }, { value: 'records', label: 'Records' }];
-  return (
-    <Card className="!p-0 overflow-hidden">
-      <button type="button" onClick={onToggle} aria-expanded={open} className="flex w-full items-center gap-4 p-5 text-left sm:p-6">
-        <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-[#62A7EA]/20 text-[#1E4FA8]">{async_ ? <Languages className="h-5 w-5" /> : <Video className="h-5 w-5" />}</span>
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[1.1rem]" style={{ fontFamily: SERIF }}>{doc}</span>
-          <span className="block truncate text-sm text-[#0C1B48]/60">{when ? fmtWhen(when) : async_ ? 'Async express consult' : 'Scheduled visit'}{a.chief_complaint ? ` - ${a.chief_complaint}` : ''}</span>
-        </span>
-        <Chip tone={statusTone(a.status)}>{humanize(a.status || 'scheduled')}</Chip>
-        <motion.span animate={{ rotate: open ? 180 : 0 }} className="text-[#0C1B48]/50"><ChevronDown className="h-5 w-5" /></motion.span>
-      </button>
-      <AnimatePresence initial={false}>
-        {open ? (
-          <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.5, ease: EASE }} className="overflow-hidden">
-            <div className="space-y-5 border-t border-[#0C1B48]/10 p-5 sm:p-6">
-              <Seg id={`visit-${id}`} value={sec} onChange={setSec} options={opts} />
-              {sec === 'room' ? <WaitingRoom id={id} /> : null}
-              {sec === 'chat' ? <Chat id={id} /> : null}
-              {sec === 'rx' ? <RxList id={id} /> : null}
-              {sec === 'records' ? <Records id={id} /> : null}
-            </div>
-          </motion.div>
-        ) : null}
-      </AnimatePresence>
     </Card>
   );
 }
 
-function VisitsTab({ focus }) {
-  const [list, setList] = useState(null);
+function VisitDetailsModal({ appointmentId, onClose, onDataChanged }) {
+  const [details, setDetails] = useState(null);
+  const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
-  const [openId, setOpenId] = useState(focus || null);
-  useEffect(() => {
-    apiFetch('/appointments').then((d) => {
-      const l = pickList(d, ['appointments']);
-      setList(l);
-      if (!focus && l.length) setOpenId(apptId(l[0]));
-    }).catch((e) => { setErr(errText(e)); setList([]); });
-  }, [focus]);
+  const [innerTab, setInnerTab] = useState('overview');
+  const [docType, setDocType] = useState('Old Prescription');
+  const [docTitle, setDocTitle] = useState('');
+  const [docFile, setDocFile] = useState(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadMsg, setUploadMsg] = useState('');
+  const [fhirBusy, setFhirBusy] = useState(false);
+  const fileRef = useRef(null);
 
-  if (list == null) return <Spinner label="Loading your visits" />;
-  const done = list.filter((a) => String(a.status).toLowerCase().includes('complet')).length;
-  const kpis = [['Total visits', list.length], ['Completed', done], ['Upcoming', Math.max(0, list.filter((a) => !/complet|cancel|no_show/i.test(String(a.status))).length)]];
-  return (
-    <div className="space-y-6">
-      <Notice tone="error">{err}</Notice>
-      <div className="grid grid-cols-3 gap-3">
-        {kpis.map(([k, v], i) => (
-          <Reveal key={k} delay={i * 0.08}>
-            <div className="rounded-3xl p-5" style={{ backgroundColor: i === 0 ? C.navy : i === 1 ? C.glacier : C.lemon, color: i === 0 ? C.frost : C.navy }}>
-              <p className="text-4xl font-light leading-none sm:text-5xl" style={{ fontFamily: SERIF }}><LiveNumber value={v} /></p>
-              <p className="mt-2 text-xs font-semibold sm:text-sm">{k}</p>
-            </div>
-          </Reveal>
-        ))}
-      </div>
-      {!list.length ? <Empty icon={CalendarClock} title="No visits yet" body="Book your first visit from the Find a doctor tab." /> : null}
-      <div className="space-y-3">
-        {list.map((a, i) => (
-          <Reveal key={apptId(a) ?? i} delay={Math.min(i, 6) * 0.05}>
-            <Visit a={a} open={openId === apptId(a)} onToggle={() => setOpenId(openId === apptId(a) ? null : apptId(a))} />
-          </Reveal>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-/* ---------------------------------------------------------------- LABS */
-
-const SKIP = /^(id|user_id|patient_id|appointment_id|created_at|updated_at|recorded_at|logged_at|note|notes|doctor_flagged|day3_ai_assessment)$/i;
-
-function VitalsCard() {
-  const [f, setF] = useState({ sys: '', dia: '', temp: '', glucose: '', pain: 3, note: '' });
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState('');
-  const [result, setResult] = useState(null);
-  const [hist, setHist] = useState(null);
-  const loadHist = useCallback(() => { apiFetch('/patients/me/vitals').then((d) => setHist(pickList(d, ['vitals']))).catch(() => setHist([])); }, []);
-  useEffect(() => { loadHist(); }, [loadHist]);
-
-  const submit = async (e) => {
-    e.preventDefault();
-    setErr('');
-    if (!f.sys && !f.temp && !f.glucose) { setErr('Add at least a blood pressure, temperature, or glucose reading.'); return; }
-    setBusy(true);
+  const loadDetails = useCallback(async () => {
+    if (!appointmentId) return;
+    setLoading(true); setErr('');
     try {
-      const n = (v) => (v === '' ? undefined : Number(v));
-      const body = {
-        systolic_bp: n(f.sys) ?? null,
-        diastolic_bp: n(f.dia) ?? null,
-        temperature_f: n(f.temp) ?? null,
-        blood_sugar_mg_dl: n(f.glucose) ?? null,
-        pain_level_1_10: Number(f.pain),
-        symptoms_note: f.note || '',
-      };
-      const res = await apiFetch('/patients/me/vitals', { method: 'POST', body: JSON.stringify(body) });
-      setResult(res);
-      setF({ sys: '', dia: '', temp: '', glucose: '', pain: 3, note: '' });
-      loadHist();
-    } catch (e2) { setErr(errText(e2)); } finally { setBusy(false); }
-  };
+      setDetails(await apiFetch(`/appointments/${appointmentId}/details`));
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [appointmentId]);
 
-  const v = (result && (result.vital || result.vitals || result)) || {};
-  const flagged = v.doctor_flagged ?? (result && result.doctor_flagged);
-  const ai = v.day3_ai_assessment ?? (result && result.day3_ai_assessment);
-  const painColor = f.pain <= 3 ? C.glacier : f.pain <= 6 ? C.lemon : C.coral;
+  useEffect(() => {
+    if (appointmentId) {
+      setInnerTab('overview');
+      setUploadMsg('');
+      loadDetails();
+    }
+  }, [appointmentId, loadDetails]);
 
-  return (
-    <Card>
-      <SectionHead title="Log today's vitals" sub="A quick check-in helps your doctor catch problems early." />
-      <form onSubmit={submit} className="space-y-4">
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="BP systolic"><Input type="number" inputMode="numeric" value={f.sys} onChange={(e) => setF({ ...f, sys: e.target.value })} placeholder="120" /></Field>
-          <Field label="BP diastolic"><Input type="number" inputMode="numeric" value={f.dia} onChange={(e) => setF({ ...f, dia: e.target.value })} placeholder="80" /></Field>
-          <Field label="Temperature (F)"><Input type="number" step="0.1" value={f.temp} onChange={(e) => setF({ ...f, temp: e.target.value })} placeholder="98.6" /></Field>
-          <Field label="Glucose (mg/dL)"><Input type="number" value={f.glucose} onChange={(e) => setF({ ...f, glucose: e.target.value })} placeholder="100" /></Field>
-        </div>
-        <div>
-          <div className="flex items-end justify-between"><span className="text-[0.78rem] font-semibold tracking-wide text-[#0C1B48]/70">Pain level</span><motion.span key={f.pain} initial={{ scale: 1.5, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} className="text-4xl font-light leading-none" style={{ fontFamily: SERIF, color: C.navy }}>{f.pain}<span className="text-base text-[#0C1B48]/40"> / 10</span></motion.span></div>
-          <input type="range" min="1" max="10" value={f.pain} onChange={(e) => setF({ ...f, pain: Number(e.target.value) })} className="mt-3 h-2 w-full cursor-pointer appearance-none rounded-full" style={{ accentColor: painColor, background: `linear-gradient(90deg, ${C.glacier}, ${C.lemon}, ${C.coral})` }} aria-label="Pain level from 1 to 10" />
-        </div>
-        <Field label="Note (optional)"><Textarea value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} className="min-h-[4.5rem]" placeholder="How are you feeling?" /></Field>
-        <Notice tone="error">{err}</Notice>
-        <Btn type="submit" variant="primary" loading={busy} className="w-full"><HeartPulse className="h-4 w-4" /> Save vitals</Btn>
-      </form>
-
-      <AnimatePresence>
-        {result ? (
-          <motion.div initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="mt-5 space-y-3">
-            {flagged ? <Notice tone="error"><strong>Flagged for your doctor.</strong> One of your readings needs a closer look.</Notice> : <Notice tone="ok">Saved. Nothing worrying was flagged.</Notice>}
-            {ai ? <div className="rounded-2xl bg-[#62A7EA]/15 p-4 text-sm"><p className="mb-2 inline-flex items-center gap-1.5 font-semibold text-[#1E4FA8]"><Activity className="h-4 w-4" /> Day-3 AI assessment</p><Pretty value={ai} /></div> : null}
-          </motion.div>
-        ) : null}
-      </AnimatePresence>
-
-      <div className="mt-6">
-        <p className="mb-3 text-xs font-semibold uppercase tracking-[0.16em] text-[#0C1B48]/45">Recent readings</p>
-        {hist == null ? <Spinner /> : !hist.length ? <p className="text-sm text-[#0C1B48]/55">Nothing logged yet.</p> : (
-          <ul className="space-y-2">
-            {hist.slice(0, 6).map((h, i) => (
-              <li key={h.id ?? i} className="rounded-2xl border border-[#0C1B48]/10 p-3 text-sm">
-                <div className="flex items-center justify-between gap-2"><span className="text-xs text-[#0C1B48]/55">{fmtWhen(h.created_at ?? h.recorded_at ?? h.logged_at)}</span>{h.doctor_flagged ? <Chip tone="coral"><AlertTriangle className="h-3 w-3" /> Flagged</Chip> : null}</div>
-                <div className="mt-2 flex flex-wrap gap-1.5">{Object.entries(h).filter(([k, val]) => !SKIP.test(k) && (typeof val === 'number' || (typeof val === 'string' && val.length < 14)) && val !== '').map(([k, val]) => <Chip key={k}>{humanize(k)}: {val}</Chip>)}</div>
-                {h.note ? <p className="mt-2 text-[#0C1B48]/70">{h.note}</p> : null}
-                {h.day3_ai_assessment ? <div className="mt-2 rounded-xl bg-[#62A7EA]/15 p-3"><Pretty value={h.day3_ai_assessment} /></div> : null}
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-    </Card>
-  );
-}
-
-function LabsCard() {
-  const [title, setTitle] = useState('');
-  const [file, setFile] = useState(null);
-  const [drag, setDrag] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState('');
-  const [labs, setLabs] = useState(null);
-  const ref = useRef(null);
-  const load = useCallback(() => { apiFetch('/patients/me/labs').then((d) => setLabs(pickList(d, ['labs']))).catch(() => setLabs([])); }, []);
-  useEffect(() => { load(); }, [load]);
-
-  const upload = async () => {
-    if (!file) return;
-    setBusy(true); setErr('');
+  const uploadDoc = async (e) => {
+    e.preventDefault();
+    if (!docFile) { setErr('Choose a PDF or image file to upload.'); return; }
+    setUploading(true); setErr(''); setUploadMsg('');
     try {
       const fd = new FormData();
-      const labTitle = (title.trim() || file.name.replace(/\.pdf$/i, '') || 'Lab Report').slice(0, 120);
-      fd.append('title', labTitle);
-      fd.append('file', file);
+      fd.append('title', docTitle.trim() || docFile.name);
+      fd.append('document_type', docType);
+      fd.append('appointment_id', String(appointmentId));
+      fd.append('file', docFile);
       await apiFetch('/patients/me/labs', { method: 'POST', body: fd });
-      setTitle(''); setFile(null); if (ref.current) ref.current.value = '';
-      load();
-    } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+      setDocTitle(''); setDocFile(null); if (fileRef.current) fileRef.current.value = '';
+      setUploadMsg('Document uploaded and shared with your doctor.');
+      await loadDetails();
+      if (onDataChanged) onDataChanged();
+    } catch (e2) {
+      setErr(errText(e2));
+    } finally {
+      setUploading(false);
+    }
   };
 
-  return (
-    <Card>
-      <SectionHead title="Lab explainer" sub="Upload a lab PDF and get a plain-language summary in your language, plus questions for your doctor." />
-      <div className="mb-4">
-        <Field label="Lab report title (optional)">
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Complete Blood Count (Quest)" />
-        </Field>
-      </div>
-      <motion.div
-        onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
-        onDragLeave={() => setDrag(false)}
-        onDrop={(e) => { e.preventDefault(); setDrag(false); if (e.dataTransfer.files[0]) setFile(e.dataTransfer.files[0]); }}
-        animate={{ scale: drag ? 1.02 : 1 }}
-        className="rounded-3xl border-2 border-dashed p-6 text-center transition-colors"
-        style={{ borderColor: drag ? C.glacier : 'rgba(12,27,72,0.2)', backgroundColor: drag ? 'rgba(98,167,234,0.12)' : 'transparent' }}
-      >
-        <Upload className="mx-auto h-7 w-7 text-[#1E4FA8]" />
-        <p className="mt-2 text-sm">{file ? <strong>{file.name}</strong> : 'Drop a lab PDF here, or'}</p>
-        <input ref={ref} type="file" accept="application/pdf,.pdf" className="hidden" onChange={(e) => setFile(e.target.files && e.target.files[0] ? e.target.files[0] : null)} />
-        <div className="mt-3 flex justify-center gap-2"><Btn size="sm" variant="ghost" onClick={() => ref.current && ref.current.click()}>Choose file</Btn><Btn size="sm" variant="primary" loading={busy} disabled={!file} onClick={upload}>Upload and explain</Btn></div>
-      </motion.div>
-      <div className="mt-3"><Notice tone="error">{err}</Notice></div>
+  const downloadErx = async (rxId) => {
+    try {
+      const blob = await apiFetch(`/appointments/${appointmentId}/prescriptions/${rxId}/pdf`, { responseType: 'blob' });
+      saveBlob(blob, `eRx-${rxId}.pdf`);
+    } catch (e) { setErr(errText(e)); }
+  };
 
-      <div className="mt-6 space-y-3">
-        {labs == null ? <Spinner /> : !labs.length ? <p className="text-sm text-[#0C1B48]/55">No lab reports yet.</p> : labs.map((l, i) => {
-          const ex = l.ai_explainer ?? l.explainer ?? l.lab_explainer ?? l.explanation ?? l.ai_summary;
-          const qs = l.doctor_questions ?? (ex && typeof ex === 'object' ? ex.doctor_questions : null);
-          return (
-            <motion.div key={l.id ?? i} initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.05 }} className="rounded-2xl border border-[#0C1B48]/10 p-4 text-sm">
-              <div className="flex items-center gap-2"><FileText className="h-4 w-4 text-[#1E4FA8]" /><span className="font-semibold">{l.filename ?? l.file_name ?? l.original_filename ?? l.title ?? 'Lab report'}</span><span className="ml-auto text-xs text-[#0C1B48]/50">{fmtWhen(l.created_at ?? l.uploaded_at)}</span></div>
-              {ex ? <div className="mt-3 rounded-xl bg-[#62A7EA]/15 p-3"><Pretty value={ex} /></div> : <p className="mt-2 text-[#0C1B48]/55">Explanation is being prepared.</p>}
-              {qs && !(ex && typeof ex === 'object' && ex.doctor_questions) ? <div className="mt-3 rounded-xl bg-[#F2EA1E]/30 p-3"><p className="mb-1 text-xs font-semibold uppercase tracking-wider">Ask your doctor</p><Pretty value={qs} /></div> : null}
-            </motion.div>
-          );
-        })}
-      </div>
-    </Card>
+  const downloadFhir = async () => {
+    setFhirBusy(true);
+    try {
+      const d = await apiFetch(`/appointments/${appointmentId}/fhir-export`);
+      saveBlob(new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' }), `visit-${appointmentId}-fhir.json`);
+    } catch (e) { setErr(errText(e)); } finally { setFhirBusy(false); }
+  };
+
+  const a = details?.appointment;
+  const docs = details?.documents || [];
+  const rxs = details?.prescriptions || [];
+  const notes = details?.clinical_notes || [];
+
+  return (
+    <Modal
+      open={!!appointmentId}
+      onClose={onClose}
+      title={a ? `${a.condition_category} — ${a.doctor_name}` : 'Visit health details'}
+      subtitle={a ? `${fmtWhen(apptWhen(a), a.patient_timezone)} · ${a.doctor_specialty} · State: ${a.patient_physical_state}` : undefined}
+      maxWidth="max-w-4xl"
+    >
+      {loading && !details ? (
+        <Spinner label="Loading visit record" />
+      ) : (
+        <div className="space-y-5">
+          <Notice tone="error">{err}</Notice>
+          {a && (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap gap-2">
+                <Chip tone={statusTone(a.status)}>{humanize(a.status)}</Chip>
+                <Chip tone="navy">{isAsyncVisit(a) ? 'Express Async' : 'Live HD Video'}</Chip>
+                <Chip tone="soft">{docs.length} Document{docs.length === 1 ? '' : 's'}</Chip>
+                <Chip tone="glacier">{rxs.length} Tablet{rxs.length === 1 ? '' : 's'}</Chip>
+              </div>
+              <Seg
+                id="visit-detail-tab"
+                value={innerTab}
+                onChange={setInnerTab}
+                options={[
+                  { value: 'overview', label: 'Health Details' },
+                  { value: 'documents', label: `Reports (${docs.length})` },
+                  { value: 'tablets', label: `Tablets (${rxs.length})` },
+                  { value: 'actions', label: isPastVisit(a) ? 'Chat and Export' : 'Video and Chat' },
+                ]}
+              />
+            </div>
+          )}
+
+          {innerTab === 'overview' && a && (
+            <div className="space-y-4">
+              <Card>
+                <SectionHead title="Health condition and reported symptoms" />
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wider text-[#0C1B48]/50">Condition category</p>
+                    <p className="mt-1 font-semibold">{a.condition_category}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wider text-[#0C1B48]/50">Attending physician</p>
+                    <p className="mt-1 font-semibold">{a.doctor_name} {a.doctor_npi ? `(NPI: ${a.doctor_npi})` : ''}</p>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-[#0C1B48]/50">Reported symptoms / patient note</p>
+                    <p className="mt-1 rounded-2xl bg-[#EEF4FC] p-4 text-sm leading-relaxed">{a.chief_complaint || 'No notes recorded.'}</p>
+                  </div>
+                </div>
+              </Card>
+
+              <Card>
+                <SectionHead title="Doctor clinical summary and care plan" sub="Signed medical record from your physician for this visit date." />
+                {notes.length === 0 ? (
+                  <p className="text-sm text-[#0C1B48]/60">No signed doctor clinical summary yet for this visit. It will appear here once your doctor completes the consultation.</p>
+                ) : (
+                  <div className="space-y-4">
+                    {notes.map((n) => (
+                      <div key={n.id} className="space-y-3 rounded-2xl border border-[#0C1B48]/10 bg-[#EEF4FC]/70 p-4 text-sm">
+                        {n.assessment ? <div><p className="text-xs font-semibold uppercase tracking-wider text-[#1E4FA8]">Assessment / Diagnosis</p><p className="mt-1">{n.assessment}</p></div> : null}
+                        {n.plan ? <div><p className="text-xs font-semibold uppercase tracking-wider text-[#1E4FA8]">Treatment Plan</p><p className="mt-1">{n.plan}</p></div> : null}
+                        {n.patient_instructions_en ? <div><p className="text-xs font-semibold uppercase tracking-wider text-[#1E4FA8]">Care Instructions</p><p className="mt-1 font-medium">{n.patient_instructions_en}</p></div> : null}
+                        {Array.isArray(n.icd10_codes) && n.icd10_codes.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {n.icd10_codes.map((c, idx) => <Chip key={idx} tone="navy">{c.code}: {c.description}</Chip>)}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
+            </div>
+          )}
+
+          {innerTab === 'documents' && (
+            <div className="space-y-4">
+              <Card>
+                <SectionHead
+                  title="Attached reports and documents for this visit"
+                  sub="Old prescriptions, X-rays, scan reports, and lab reports linked to this date. Your doctor can view and download these immediately."
+                />
+                {docs.length === 0 ? (
+                  <Empty icon={FolderOpen} title="No documents attached to this visit yet" body="Upload an old prescription, X-ray, scan report, or lab PDF below so your doctor can review it." />
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[540px] border-collapse text-left text-sm">
+                      <thead>
+                        <tr className="border-b border-[#0C1B48]/12 text-[0.72rem] font-semibold uppercase tracking-wider text-[#0C1B48]/55">
+                          <th className="py-2.5 pr-3">Type</th>
+                          <th className="py-2.5 pr-4">Document Title</th>
+                          <th className="py-2.5 pr-4">File</th>
+                          <th className="py-2.5 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#0C1B48]/8">
+                        {docs.map((d) => (
+                          <tr key={d.id}>
+                            <td className="py-3 pr-3"><Chip tone="glacier">{d.document_type || 'Report'}</Chip></td>
+                            <td className="py-3 pr-4 font-semibold">{d.title}</td>
+                            <td className="py-3 pr-4 text-xs text-[#0C1B48]/65">{d.original_filename}</td>
+                            <td className="py-3 text-right">
+                              <div className="inline-flex gap-2">
+                                <Btn
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => openFileInNewTab(`/appointments/${appointmentId}/documents/${d.id}/file`, d.original_filename).catch((e) => setErr(errText(e)))}
+                                >
+                                  <Eye className="h-3.5 w-3.5" /> View
+                                </Btn>
+                                <Btn
+                                  size="sm"
+                                  variant="primary"
+                                  onClick={() => apiFetch(`/appointments/${appointmentId}/documents/${d.id}/file`, { responseType: 'blob' }).then((b) => saveBlob(b, d.original_filename)).catch((e) => setErr(errText(e)))}
+                                >
+                                  <Download className="h-3.5 w-3.5" /> Download
+                                </Btn>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </Card>
+
+              <Card>
+                <SectionHead title="Upload a report for this visit" sub="Supports PDF, JPG, PNG, and WEBP (up to 10 MB). Stored securely and visible on the Doctor dashboard." />
+                <form onSubmit={uploadDoc} className="space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field label="Document type">
+                      <Select value={docType} onChange={(e) => setDocType(e.target.value)}>
+                        {DOC_TYPES.map((dt) => <option key={dt}>{dt}</option>)}
+                      </Select>
+                    </Field>
+                    <Field label="Document title">
+                      <Input value={docTitle} onChange={(e) => setDocTitle(e.target.value)} placeholder="e.g., Prior Blood Test or Chest X-Ray" />
+                    </Field>
+                  </div>
+                  <input ref={fileRef} type="file" accept=".pdf,image/*" className="hidden" onChange={(e) => setDocFile(e.target.files?.[0] || null)} />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Btn size="sm" variant="ghost" onClick={() => fileRef.current?.click()}>
+                      <Upload className="h-4 w-4" /> {docFile ? docFile.name.slice(0, 28) : 'Choose PDF or Image'}
+                    </Btn>
+                    <Btn type="submit" size="sm" variant="primary" loading={uploading} disabled={!docFile}>
+                      Upload Document
+                    </Btn>
+                  </div>
+                  <Notice tone="ok">{uploadMsg}</Notice>
+                </form>
+              </Card>
+            </div>
+          )}
+
+          {innerTab === 'tablets' && (
+            <Card>
+              <SectionHead title="Prescribed tablets and medications" sub="Doctor-signed prescriptions issued for this appointment." />
+              {rxs.length === 0 ? (
+                <Empty icon={Pill} title="No signed prescriptions for this visit" body="Once your licensed doctor approves and signs a prescription, your tablets and eRx PDF will appear here." />
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[600px] border-collapse text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-[#0C1B48]/12 text-[0.72rem] font-semibold uppercase tracking-wider text-[#0C1B48]/55">
+                        <th className="py-2.5 pr-3">Medication / Tablet</th>
+                        <th className="py-2.5 pr-4">Dosage &amp; Schedule</th>
+                        <th className="py-2.5 pr-4">Qty / Days</th>
+                        <th className="py-2.5 pr-4">Instructions</th>
+                        <th className="py-2.5 text-right">eRx PDF</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#0C1B48]/8">
+                      {rxs.map((rx) => (
+                        <tr key={rx.id}>
+                          <td className="py-3 pr-3">
+                            <p className="font-semibold text-[#0C1B48]">{rx.medication_name}</p>
+                            {rx.generic_name ? <p className="text-xs text-[#0C1B48]/55">Generic: {rx.generic_name}</p> : null}
+                            {rx.pharmacy_name ? <p className="text-xs text-[#1E4FA8]">{rx.pharmacy_name}</p> : null}
+                          </td>
+                          <td className="py-3 pr-4">
+                            <p className="font-medium">{rx.dosage}</p>
+                            <p className="text-xs text-[#0C1B48]/65">{rx.frequency}</p>
+                          </td>
+                          <td className="py-3 pr-4 text-xs">{rx.quantity} units / {rx.duration_days} days (Refills: {rx.refills})</td>
+                          <td className="py-3 pr-4 text-xs text-[#0C1B48]/80">{rx.instructions_en}</td>
+                          <td className="py-3 text-right">
+                            {rx.has_pdf ? (
+                              <Btn size="sm" variant="primary" onClick={() => downloadErx(rx.id)}>
+                                <Download className="h-3.5 w-3.5" /> PDF
+                              </Btn>
+                            ) : <Chip>Signed</Chip>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </Card>
+          )}
+
+          {innerTab === 'actions' && a && (
+            <div className="space-y-4">
+              {!isAsyncVisit(a) && !isPastVisit(a) && <WaitingRoomInline id={appointmentId} />}
+              <DirectChatInline id={appointmentId} />
+              <Card>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="font-semibold">Export HL7 FHIR R4 Visit Summary</p>
+                    <p className="text-xs text-[#0C1B48]/60">Download a portable clinical record JSON bundle for external clinics.</p>
+                  </div>
+                  <Btn size="sm" variant="ghost" loading={fhirBusy} onClick={downloadFhir}>
+                    <FileJson className="h-4 w-4" /> Download FHIR JSON
+                  </Btn>
+                </div>
+              </Card>
+            </div>
+          )}
+        </div>
+      )}
+    </Modal>
   );
 }
 
-function LabsTab() {
-  return <div className="grid gap-6 xl:grid-cols-2"><Reveal><VitalsCard /></Reveal><Reveal delay={0.1}><LabsCard /></Reveal></div>;
+/* --------------------------------------- MY VISITS & RECORDS TAB */
+
+function VisitsTab({ focus }) {
+  const [appts, setAppts] = useState(null);
+  const [filter, setFilter] = useState('all'); // all | present | past
+  const [selectedId, setSelectedId] = useState(focus || null);
+  const [err, setErr] = useState('');
+
+  const load = useCallback(() => {
+    apiFetch('/appointments')
+      .then((d) => setAppts(pickList(d, ['appointments'])))
+      .catch((e) => { setErr(errText(e)); setAppts([]); });
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => { if (focus) setSelectedId(focus); }, [focus]);
+
+  const presentCount = useMemo(() => (appts || []).filter((a) => !isPastVisit(a)).length, [appts]);
+  const pastCount = useMemo(() => (appts || []).filter((a) => isPastVisit(a)).length, [appts]);
+
+  const visible = useMemo(() => {
+    const list = appts || [];
+    if (filter === 'present') return list.filter((a) => !isPastVisit(a));
+    if (filter === 'past') return list.filter((a) => isPastVisit(a));
+    return list;
+  }, [appts, filter]);
+
+  return (
+    <div className="space-y-6">
+      <div className="grid gap-4 sm:grid-cols-3">
+        <Card>
+          <p className="text-xs font-semibold uppercase tracking-wider text-[#0C1B48]/55">Total visits</p>
+          <p className="mt-2 text-4xl font-light" style={{ fontFamily: SERIF }}>{appts ? appts.length : '—'}</p>
+        </Card>
+        <Card>
+          <p className="text-xs font-semibold uppercase tracking-wider text-[#0C1B48]/55">Present / Upcoming</p>
+          <p className="mt-2 text-4xl font-light text-[#1E4FA8]" style={{ fontFamily: SERIF }}>{appts ? presentCount : '—'}</p>
+        </Card>
+        <Card>
+          <p className="text-xs font-semibold uppercase tracking-wider text-[#0C1B48]/55">Past completed visits</p>
+          <p className="mt-2 text-4xl font-light" style={{ fontFamily: SERIF }}>{appts ? pastCount : '—'}</p>
+        </Card>
+      </div>
+
+      <Notice tone="error">{err}</Notice>
+
+      <Card>
+        <SectionHead
+          title="Appointment history and health records"
+          sub="Click View Details on any appointment date to inspect your health condition, attached reports, and prescribed tablets."
+          right={
+            <Seg
+              id="visit-history-filter"
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { value: 'all', label: `All (${appts ? appts.length : 0})` },
+                { value: 'present', label: `Present (${presentCount})` },
+                { value: 'past', label: `Past (${pastCount})` },
+              ]}
+            />
+          }
+        />
+
+        {appts === null ? (
+          <Spinner label="Loading your appointment records" />
+        ) : visible.length === 0 ? (
+          <Empty
+            icon={CalendarClock}
+            title="No appointments in this view"
+            body="Book a doctor from the Find a Doctor tab and your appointments, reports, and prescriptions will appear in this table."
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[820px] border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-[#0C1B48]/12 text-[0.72rem] font-semibold uppercase tracking-[0.12em] text-[#0C1B48]/55">
+                  <th className="py-3 pr-3">S.No</th>
+                  <th className="py-3 pr-4">Appointment Date</th>
+                  <th className="py-3 pr-4">Doctor Seen</th>
+                  <th className="py-3 pr-4">Condition</th>
+                  <th className="py-3 pr-4">Visit Type</th>
+                  <th className="py-3 pr-4">Status</th>
+                  <th className="py-3 pr-4">Reports / Rx</th>
+                  <th className="py-3 text-right">Details</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#0C1B48]/8">
+                {visible.map((a, idx) => {
+                  const id = apptId(a);
+                  const past = isPastVisit(a);
+                  return (
+                    <tr key={id} className="transition-colors hover:bg-[#EEF4FC]/75">
+                      <td className="py-4 pr-3 font-semibold text-[#0C1B48]/55">{idx + 1}</td>
+                      <td className="py-4 pr-4">
+                        <p className="font-semibold text-[#0C1B48]">{fmtWhen(apptWhen(a), a.patient_timezone)}</p>
+                        <p className="text-xs text-[#0C1B48]/50">{past ? 'Past record' : 'Present / Active'}</p>
+                      </td>
+                      <td className="py-4 pr-4">
+                        <p className="font-semibold">{a.doctor_name}</p>
+                        <p className="text-xs text-[#0C1B48]/55">{a.doctor_specialty}</p>
+                      </td>
+                      <td className="py-4 pr-4 text-[#0C1B48]/85">{a.condition_category}</td>
+                      <td className="py-4 pr-4">
+                        <Chip tone="soft">{isAsyncVisit(a) ? 'Express' : 'Live Video'}</Chip>
+                      </td>
+                      <td className="py-4 pr-4">
+                        <Chip tone={statusTone(a.status)}>{humanize(a.status)}</Chip>
+                      </td>
+                      <td className="py-4 pr-4 text-xs text-[#0C1B48]/70">
+                        {a.documents_count ?? 0} report{(a.documents_count ?? 0) === 1 ? '' : 's'} &middot; {a.prescriptions_count ?? 0} tablet{(a.prescriptions_count ?? 0) === 1 ? '' : 's'}
+                      </td>
+                      <td className="py-4 text-right">
+                        <Btn size="sm" variant="primary" onClick={() => setSelectedId(id)}>
+                          <Eye className="h-3.5 w-3.5" /> View Details
+                        </Btn>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <VisitDetailsModal
+        appointmentId={selectedId}
+        onClose={() => setSelectedId(null)}
+        onDataChanged={load}
+      />
+    </div>
+  );
 }
 
-/* ------------------------------------------------------------- PROFILE */
-
-const READONLY = /(^id$|_id$|^email$|^role$|_at$|_url$|status|verified|path|filename|password|^mfa|^is_|^npi)/i;
-const setIn = (obj, path, val) => {
-  if (path.length === 1) return { ...obj, [path[0]]: val };
-  return { ...obj, [path[0]]: setIn(obj[path[0]] || {}, path.slice(1), val) };
-};
+/* ----------------------------------------------------- PROFILE TAB (PRESERVED) */
 
 const EDITABLE_PATIENT_KEYS = [
   'date_of_birth', 'height_inches', 'weight_lbs', 'home_state', 'preferred_language',
@@ -952,7 +1689,6 @@ export default function PatientPortal() {
     <PortalShell role="patient" tabs={TABS} active={tab} onChange={setTab} title={t.heading} subtitle={t.subtitle}>
       {tab === 'book' && <BookTab onBooked={(id) => { setFocus(id || null); setTab('visits'); }} />}
       {tab === 'visits' && <VisitsTab focus={focus} />}
-      {tab === 'labs' && <LabsTab />}
       {tab === 'profile' && <ProfileTab />}
     </PortalShell>
   );

@@ -46,7 +46,7 @@ export function AuthProvider({ children }) {
       'Mild Digestive & GI Care',
       'Pink Eye & Minor Ear Care',
     ],
-    supported_languages: ['English', 'Spanish', 'Mandarin', 'Tagalog', 'Vietnamese'],
+    supported_languages: ['English'],
     default_live_video_fee_usd: 69,
     default_async_express_fee_usd: 29,
     hipaa_idle_timeout_minutes: 15,

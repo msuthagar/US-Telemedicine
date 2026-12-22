@@ -1,3 +1,4 @@
+from fastapi.responses import FileResponse
 from datetime import date
 from decimal import Decimal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
@@ -189,21 +190,24 @@ async def upload_photo_id(
 
 
 @router.get("/me/labs")
-def list_my_labs(current_user: User = Depends(require_roles("patient")), db: Session = Depends(get_db)):
+def list_my_labs(
+    appointment_id: str | None = None,
+    current_user: User = Depends(require_roles("patient")),
+    db: Session = Depends(get_db),
+):
     p = db.execute(select(PatientProfile).where(PatientProfile.user_id == current_user.id)).scalar_one_or_none()
-    labs = db.execute(
-        select(PatientLabReport).where(PatientLabReport.patient_id == p.id).order_by(desc(PatientLabReport.created_at))
-    ).scalars().all()
+    stmt = select(PatientLabReport).where(PatientLabReport.patient_id == p.id)
+    if appointment_id:
+        stmt = stmt.where(PatientLabReport.appointment_id == appointment_id)
+    labs = db.execute(stmt.order_by(desc(PatientLabReport.created_at))).scalars().all()
     return [
         {
             "id": l.id,
+            "appointment_id": l.appointment_id,
             "title": l.title,
+            "document_type": getattr(l, "document_type", "Lab Report") or "Lab Report",
             "original_filename": l.original_filename,
-            "ai_explanation_en": l.ai_explanation_en,
-            "ai_explanation_translated": l.ai_explanation_translated,
-            "flagged_values": l.flagged_values,
-            "doctor_questions": l.doctor_questions,
-            "ai_disclosure_badge": l.ai_disclosure_badge,
+            "mime_type": l.mime_type,
             "created_at": l.created_at.isoformat(),
         }
         for l in labs
@@ -211,30 +215,33 @@ def list_my_labs(current_user: User = Depends(require_roles("patient")), db: Ses
 
 
 @router.post("/me/labs")
-async def upload_lab_and_explain(
+async def upload_patient_document(
     request: Request,
     title: str = Form(...),
+    document_type: str = Form(default="Lab Report"),
     appointment_id: str | None = Form(default=None),
     file: UploadFile = File(...),
     current_user: User = Depends(require_roles("patient")),
     db: Session = Depends(get_db),
 ):
+    """Stores patient medical documents (Old Prescription, X-Ray, Scan, Lab Report) directly without patient-side AI."""
     p = db.execute(select(PatientProfile).where(PatientProfile.user_id == current_user.id)).scalar_one_or_none()
-    saved = await validate_and_save_upload(file, category="labs", allowed_types=("pdf", "jpg", "png"))
-    full_path = settings.UPLOAD_ROOT / saved["relative_path"]
+    saved = await validate_and_save_upload(file, category="labs", allowed_types=("pdf", "jpg", "png", "webp"))
 
-    ai_exp = explain_lab_report(full_path, p.preferred_language)
+    doc_type_clean = (document_type or "Lab Report").strip()[:48]
     lab = PatientLabReport(
         patient_id=p.id,
         appointment_id=appointment_id or None,
-        title=title.strip(),
+        title=title.strip() or saved["original_filename"],
+        document_type=doc_type_clean,
         file_path=saved["relative_path"],
         original_filename=saved["original_filename"],
         mime_type=saved["mime_type"],
-        ai_explanation_en=ai_exp["explanation_en"],
-        ai_explanation_translated=ai_exp["explanation_translated"],
-        flagged_values=ai_exp["flagged_values"],
-        doctor_questions=ai_exp["doctor_questions"],
+        ai_explanation_en=None,
+        ai_explanation_translated=None,
+        flagged_values=[],
+        doctor_questions=[],
+        ai_disclosure_badge="Patient Uploaded Medical Document",
     )
     db.add(lab)
     db.commit()
@@ -242,24 +249,43 @@ async def upload_lab_and_explain(
 
     record_audit_event(
         db,
-        action="PATIENT_LAB_UPLOADED_AI_EXPLAINED",
+        action="PATIENT_DOCUMENT_UPLOADED",
         resource_type="patient_lab_report",
         resource_id=lab.id,
         actor_user_id=current_user.id,
         actor_role="patient",
         ip_address=request.client.host if request.client else None,
-        details={"title": lab.title, "language": p.preferred_language},
+        details={"title": lab.title, "document_type": doc_type_clean, "appointment_id": appointment_id},
     )
     return {
         "id": lab.id,
+        "appointment_id": lab.appointment_id,
         "title": lab.title,
+        "document_type": lab.document_type,
         "original_filename": lab.original_filename,
-        "ai_explanation_en": lab.ai_explanation_en,
-        "ai_explanation_translated": lab.ai_explanation_translated,
-        "flagged_values": lab.flagged_values,
-        "doctor_questions": lab.doctor_questions,
-        "ai_disclosure_badge": lab.ai_disclosure_badge,
+        "mime_type": lab.mime_type,
+        "created_at": lab.created_at.isoformat(),
     }
+
+
+@router.get("/me/labs/{lab_id}/file")
+def download_my_document(
+    lab_id: str,
+    current_user: User = Depends(require_roles("patient")),
+    db: Session = Depends(get_db),
+):
+    p = db.execute(select(PatientProfile).where(PatientProfile.user_id == current_user.id)).scalar_one_or_none()
+    doc = db.get(PatientLabReport, lab_id)
+    if not doc or not p or doc.patient_id != p.id:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    full_path = (settings.UPLOAD_ROOT / doc.file_path).resolve()
+    if not full_path.exists():
+        raise HTTPException(status_code=404, detail="Document file is missing from storage.")
+    return FileResponse(
+        path=str(full_path),
+        media_type=doc.mime_type or "application/octet-stream",
+        filename=doc.original_filename,
+    )
 
 
 @router.get("/me/vitals")

@@ -51,23 +51,24 @@ export default function HipaaIdleGuard() {
         navigate('/auth?timeout=1', { replace: true });
       }
     };
+
     const bump = () => {
-      if (!warnRef.current) last.current = Date.now();
+      if (!warnRef.current && !outRef.current) last.current = Date.now();
     };
-    const demo = () => {
-      last.current = Date.now() - warnAt * 1000;
-      tick();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') tick();
     };
 
     const evs = ['pointerdown', 'pointermove', 'keydown', 'scroll', 'wheel', 'touchstart'];
     evs.forEach((e) => window.addEventListener(e, bump, { passive: true }));
-    window.addEventListener('hipaa-demo-warning', demo);
+    document.addEventListener('visibilitychange', onVisible);
     const iv = setInterval(tick, 1000);
     tick();
+
     return () => {
       clearInterval(iv);
       evs.forEach((e) => window.removeEventListener(e, bump));
-      window.removeEventListener('hipaa-demo-warning', demo);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [authed, limit, warnAt, logout, navigate, setWarn]);
 
@@ -75,9 +76,7 @@ export default function HipaaIdleGuard() {
     setBusy(true);
     try {
       await apiFetch('/auth/session/keepalive', { method: 'POST' });
-    } catch {
-      // keep the local session alive regardless
-    }
+    } catch {}
     last.current = Date.now();
     setWarn(false);
     setBusy(false);
@@ -100,7 +99,7 @@ export default function HipaaIdleGuard() {
         <motion.div
           key="idle"
           className="fixed inset-0 z-[9500] grid place-items-center p-4"
-          style={{ backgroundColor: 'rgba(6,13,42,0.78)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)' }}
+          style={{ backgroundColor: 'rgba(6,13,42,0.82)' }}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -110,35 +109,32 @@ export default function HipaaIdleGuard() {
             aria-modal="true"
             aria-labelledby="idle-title"
             aria-describedby="idle-desc"
-            initial={{ opacity: 0, y: 40, scale: 0.94 }}
+            initial={{ opacity: 0, y: 30, scale: 0.96 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 20, scale: 0.96 }}
-            transition={{ duration: 0.6, ease: EASE }}
-            className="relative w-full max-w-md overflow-hidden rounded-[2rem] p-8 text-center"
+            exit={{ opacity: 0, y: 16, scale: 0.97 }}
+            transition={{ duration: 0.45, ease: EASE }}
+            className="relative w-full max-w-md rounded-[2rem] p-8 text-center shadow-2xl"
             style={{ backgroundColor: C.navy, color: C.frost, border: '1px solid rgba(98,167,234,0.4)' }}
           >
-            <div aria-hidden="true" className="pointer-events-none absolute inset-0" style={{ background: 'radial-gradient(60% 50% at 50% 0%, rgba(98,167,234,0.35), transparent 70%)' }} />
-            <div className="relative">
-              <div className="relative mx-auto h-36 w-36">
-                <svg viewBox="0 0 120 120" className="h-full w-full -rotate-90" aria-hidden="true">
-                  <circle cx="60" cy="60" r={R} fill="none" stroke="rgba(238,244,252,0.12)" strokeWidth="6" />
-                  <circle cx="60" cy="60" r={R} fill="none" stroke={remaining <= 30 ? C.coral : C.lemon} strokeWidth="6" strokeLinecap="round" strokeDasharray={circ} strokeDashoffset={circ * (1 - frac)} style={{ transition: 'stroke-dashoffset 1s linear, stroke .4s' }} />
-                </svg>
-                <div className="absolute inset-0 grid place-items-center">
-                  <span className="text-[2.2rem] font-light tabular-nums" style={{ fontFamily: SERIF }} aria-live="off">{mmss(remaining)}</span>
-                </div>
+            <div className="relative mx-auto h-36 w-36">
+              <svg viewBox="0 0 120 120" className="h-full w-full -rotate-90" aria-hidden="true">
+                <circle cx="60" cy="60" r={R} fill="none" stroke="rgba(238,244,252,0.14)" strokeWidth="6" />
+                <circle cx="60" cy="60" r={R} fill="none" stroke={remaining <= 30 ? C.coral : C.lemon} strokeWidth="6" strokeLinecap="round" strokeDasharray={circ} strokeDashoffset={circ * (1 - frac)} style={{ transition: 'stroke-dashoffset 1s linear, stroke .4s' }} />
+              </svg>
+              <div className="absolute inset-0 grid place-items-center">
+                <span className="text-[2.2rem] font-light tabular-nums" style={{ fontFamily: SERIF }} aria-live="off">{mmss(remaining)}</span>
               </div>
-              <div className="mx-auto mt-5 inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-semibold" style={{ backgroundColor: 'rgba(242,234,30,0.16)', color: C.lemon }}>
-                <ShieldAlert className="h-3.5 w-3.5" /> HIPAA session protection
-              </div>
-              <h2 id="idle-title" className="mt-4 text-[1.9rem] font-light leading-tight tracking-[-0.02em]" style={{ fontFamily: SERIF }}>Still there?</h2>
-              <p id="idle-desc" className="mt-3 text-[0.95rem] leading-relaxed" style={{ color: 'rgba(238,244,252,0.72)' }}>
-                You have been inactive for a while. To protect patient records, we sign you out when the timer reaches zero.
-              </p>
-              <div className="mt-7 flex flex-col gap-3 sm:flex-row sm:justify-center">
-                <Btn variant="lemon" size="lg" onClick={stay} loading={busy} autoFocus>Stay Logged In</Btn>
-                <Btn variant="light" size="lg" onClick={signOutNow}>Sign out now</Btn>
-              </div>
+            </div>
+            <div className="mx-auto mt-5 inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-semibold" style={{ backgroundColor: 'rgba(242,234,30,0.16)', color: C.lemon }}>
+              <ShieldAlert className="h-3.5 w-3.5" /> Session timeout warning
+            </div>
+            <h2 id="idle-title" className="mt-4 text-[1.9rem] font-light leading-tight tracking-[-0.02em]" style={{ fontFamily: SERIF }}>Still there?</h2>
+            <p id="idle-desc" className="mt-3 text-[0.95rem] leading-relaxed" style={{ color: 'rgba(238,244,252,0.75)' }}>
+              You will be signed out automatically when the timer reaches zero.
+            </p>
+            <div className="mt-7 flex flex-col gap-3 sm:flex-row sm:justify-center">
+              <Btn variant="lemon" size="lg" onClick={stay} loading={busy} autoFocus>Stay Logged In</Btn>
+              <Btn variant="light" size="lg" onClick={signOutNow}>Sign out now</Btn>
             </div>
           </motion.div>
         </motion.div>

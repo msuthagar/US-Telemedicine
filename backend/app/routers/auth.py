@@ -1,13 +1,15 @@
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+import hashlib
 import re
+import secrets
 import pyotp
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import select
+from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from app.core.audit import record_audit_event
-from app.core.config import SUPPORTED_LANGUAGES, US_STATES, US_TIMEZONES, settings
+from app.core.config import US_STATES, US_TIMEZONES, settings
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.security import (
@@ -21,9 +23,15 @@ from app.core.security import (
     verify_mfa_code,
     verify_password,
 )
+from app.models.clinical import EmailOtpCode
 from app.models.user import DoctorProfile, PatientProfile, User
+from app.services.email_service import (
+    send_login_success_email,
+    send_registration_otp_email,
+    smtp_configured,
+)
 
-router = APIRouter(prefix="/auth", tags=["Authentication & MFA"])
+router = APIRouter(prefix="/auth", tags=["Authentication, SMTP OTP & MFA"])
 
 
 class PatientRegisterRequest(BaseModel):
@@ -38,7 +46,7 @@ class PatientRegisterRequest(BaseModel):
     current_medications: str = "None reported"
     preferred_language: str = "English"
     home_state: str = "CA"
-    insurance_plan_type: str = "self_pay"  # self_pay | commercial | medicare | medicaid
+    insurance_plan_type: str = "self_pay"
 
 
 class DoctorRegisterRequest(BaseModel):
@@ -60,6 +68,15 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class EmailOtpVerifyRequest(BaseModel):
+    email: EmailStr
+    otp: str = Field(min_length=6, max_length=6)
+
+
+class EmailOtpResendRequest(BaseModel):
+    email: EmailStr
+
+
 class MfaVerifyRequest(BaseModel):
     mfa_challenge_token: str
     code: str = Field(min_length=6, max_length=8)
@@ -67,6 +84,26 @@ class MfaVerifyRequest(BaseModel):
 
 class SessionLogoutRequest(BaseModel):
     reason: str = "user_logout"
+
+
+def _hash_otp(email: str, code: str) -> str:
+    raw = f"{email.lower().strip()}:{code.strip()}:{settings.JWT_SECRET_KEY}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _issue_registration_otp(db: Session, user: User) -> tuple[str, dict]:
+    code = f"{secrets.randbelow(900000) + 100000:06d}"
+    otp_row = EmailOtpCode(
+        email=user.email.lower(),
+        otp_hash=_hash_otp(user.email, code),
+        purpose="registration",
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        used=False,
+    )
+    db.add(otp_row)
+    db.commit()
+    mail_res = send_registration_otp_email(user.email, user.full_name, code, user.role)
+    return code, mail_res
 
 
 def _serialize_user(user: User) -> dict:
@@ -77,12 +114,13 @@ def _serialize_user(user: User) -> dict:
         "full_name": user.full_name,
         "phone_us": user.phone_us,
         "mfa_enabled": user.mfa_enabled,
+        "email_verified": getattr(user, "email_verified", True),
     }
     if user.role == "patient" and user.patient_profile:
         p = user.patient_profile
         data["patient_profile_id"] = p.id
         data["home_state"] = p.home_state
-        data["preferred_language"] = p.preferred_language
+        data["preferred_language"] = "English"
         data["insurance_plan_type"] = p.insurance_plan_type
         data["insurance_verification_status"] = p.insurance_verification_status
     elif user.role == "doctor" and user.doctor_profile:
@@ -100,22 +138,22 @@ def register_patient(payload: PatientRegisterRequest, request: Request, db: Sess
     state_code = payload.home_state.upper().strip()
     if state_code not in US_STATES:
         raise HTTPException(status_code=400, detail="Invalid US state code. Must be one of 50 US states or DC.")
-    if payload.preferred_language not in SUPPORTED_LANGUAGES:
-        raise HTTPException(status_code=400, detail=f"Supported languages: {', '.join(SUPPORTED_LANGUAGES)}")
     if payload.insurance_plan_type not in ("self_pay", "commercial", "medicaid", "medicare"):
         raise HTTPException(status_code=400, detail="Invalid insurance_plan_type.")
 
-    existing = db.execute(select(User).where(User.email == payload.email.lower())).scalar_one_or_none()
+    email_clean = payload.email.lower().strip()
+    existing = db.execute(select(User).where(User.email == email_clean)).scalar_one_or_none()
     if existing:
-        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+        raise HTTPException(status_code=409, detail="This email is already registered. Please sign in with your email and password.")
 
     user = User(
-        email=payload.email.lower(),
+        email=email_clean,
         password_hash=hash_password(payload.password),
         role="patient",
         full_name=payload.full_name.strip(),
         phone_us=payload.phone_us.strip(),
         mfa_enabled=False,
+        email_verified=False,
     )
     db.add(user)
     db.flush()
@@ -127,7 +165,7 @@ def register_patient(payload: PatientRegisterRequest, request: Request, db: Sess
         weight_lbs=payload.weight_lbs,
         allergies=payload.allergies.strip() or "None reported",
         current_medications=payload.current_medications.strip() or "None reported",
-        preferred_language=payload.preferred_language,
+        preferred_language="English",
         home_state=state_code,
         insurance_plan_type=payload.insurance_plan_type,
     )
@@ -135,18 +173,27 @@ def register_patient(payload: PatientRegisterRequest, request: Request, db: Sess
     db.commit()
     db.refresh(user)
 
-    token, _ = create_access_token(user_id=user.id, role=user.role, mfa_verified=True)
+    otp_code, mail_res = _issue_registration_otp(db, user)
     record_audit_event(
         db,
-        action="PATIENT_REGISTERED",
+        action="PATIENT_REGISTERED_OTP_SENT",
         resource_type="user",
         resource_id=user.id,
         actor_user_id=user.id,
         actor_role="patient",
         ip_address=request.client.host if request.client else None,
-        details={"home_state": state_code, "language": payload.preferred_language},
+        details={"home_state": state_code, "smtp_mode": mail_res.get("mode")},
     )
-    return {"access_token": token, "token_type": "bearer", "mfa_required": False, "user": _serialize_user(user)}
+    res = {
+        "otp_required": True,
+        "email": user.email,
+        "role": "patient",
+        "smtp_configured": smtp_configured(),
+        "message": "A 6-digit verification OTP has been sent to your email. Enter it to activate your account.",
+    }
+    if settings.ENVIRONMENT == "development" and not mail_res.get("sent"):
+        res["dev_otp_code"] = otp_code
+    return res
 
 
 @router.post("/register/doctor", status_code=status.HTTP_201_CREATED)
@@ -156,20 +203,22 @@ def register_doctor(payload: DoctorRegisterRequest, request: Request, db: Sessio
     if payload.timezone not in US_TIMEZONES:
         raise HTTPException(status_code=400, detail=f"Timezone must be a valid US timezone: {', '.join(US_TIMEZONES)}")
 
-    if db.execute(select(User).where(User.email == payload.email.lower())).scalar_one_or_none():
-        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+    email_clean = payload.email.lower().strip()
+    if db.execute(select(User).where(User.email == email_clean)).scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="This email is already registered. Please sign in with your email and password.")
     if db.execute(select(DoctorProfile).where(DoctorProfile.npi_number == payload.npi_number.strip())).scalar_one_or_none():
         raise HTTPException(status_code=409, detail="This 10-digit NPI number is already registered.")
 
     mfa_secret = generate_mfa_secret()
     user = User(
-        email=payload.email.lower(),
+        email=email_clean,
         password_hash=hash_password(payload.password),
         role="doctor",
         full_name=payload.full_name.strip(),
         phone_us=payload.phone_us.strip(),
         mfa_secret=mfa_secret,
         mfa_enabled=True,
+        email_verified=False,
     )
     db.add(user)
     db.flush()
@@ -179,7 +228,7 @@ def register_doctor(payload: DoctorRegisterRequest, request: Request, db: Sessio
         npi_number=payload.npi_number.strip(),
         specialty=payload.specialty.strip(),
         bio=payload.bio.strip(),
-        languages_spoken=payload.languages_spoken or ["English"],
+        languages_spoken=["English"],
         timezone=payload.timezone,
         live_video_fee_usd=payload.live_video_fee_usd,
         async_express_fee_usd=payload.async_express_fee_usd,
@@ -189,42 +238,121 @@ def register_doctor(payload: DoctorRegisterRequest, request: Request, db: Sessio
     db.commit()
     db.refresh(user)
 
+    otp_code, mail_res = _issue_registration_otp(db, user)
     record_audit_event(
         db,
-        action="DOCTOR_REGISTERED_PENDING_KYC",
+        action="DOCTOR_REGISTERED_OTP_SENT",
         resource_type="doctor_profile",
         resource_id=doc.id,
         actor_user_id=user.id,
         actor_role="doctor",
         ip_address=request.client.host if request.client else None,
-        details={"npi_number": doc.npi_number, "specialty": doc.specialty},
-    )
-
-    mfa_challenge, _ = create_access_token(
-        user_id=user.id, role="doctor", mfa_verified=False, token_type="mfa_challenge", expires_minutes=10
+        details={"npi_number": doc.npi_number, "specialty": doc.specialty, "smtp_mode": mail_res.get("mode")},
     )
     res = {
-        "mfa_required": True,
-        "mfa_challenge_token": mfa_challenge,
-        "mfa_secret": mfa_secret,
+        "otp_required": True,
+        "email": user.email,
+        "role": "doctor",
+        "smtp_configured": smtp_configured(),
         "mfa_provisioning_uri": get_mfa_provisioning_uri(mfa_secret, user.email),
-        "user": _serialize_user(user),
-        "message": "Doctor registered in PENDING KYC status. Complete MFA login, then upload each State Medical Board certificate.",
+        "message": "Doctor account created in Pending KYC status. Enter the 6-digit email OTP to verify your email.",
     }
-    if settings.ENVIRONMENT == "development":
-        res["dev_totp_code"] = pyotp.TOTP(mfa_secret).now()
+    if settings.ENVIRONMENT == "development" and not mail_res.get("sent"):
+        res["dev_otp_code"] = otp_code
+    return res
+
+
+@router.post("/verify-email-otp")
+def verify_email_otp(payload: EmailOtpVerifyRequest, request: Request, db: Session = Depends(get_db)):
+    email_clean = payload.email.lower().strip()
+    user = db.execute(select(User).where(User.email == email_clean)).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="No pending registration found for this email.")
+    if user.email_verified:
+        raise HTTPException(status_code=400, detail="Email is already verified. Please sign in with your email and password.")
+
+    latest = db.execute(
+        select(EmailOtpCode)
+        .where(EmailOtpCode.email == email_clean, EmailOtpCode.used.is_(False))
+        .order_by(desc(EmailOtpCode.created_at))
+    ).scalars().first()
+
+    now = datetime.now(timezone.utc)
+    if not latest or latest.expires_at < now or latest.otp_hash != _hash_otp(email_clean, payload.otp):
+        raise HTTPException(status_code=400, detail="Invalid or expired 6-digit email OTP.")
+
+    latest.used = True
+    user.email_verified = True
+    db.commit()
+    db.refresh(user)
+
+    ip = request.client.host if request.client else None
+    record_audit_event(
+        db,
+        action="EMAIL_OTP_VERIFIED",
+        resource_type="user",
+        resource_id=user.id,
+        actor_user_id=user.id,
+        actor_role=user.role,
+        ip_address=ip,
+    )
+
+    if user.role == "patient":
+        token, _ = create_access_token(user_id=user.id, role=user.role, mfa_verified=True)
+        send_login_success_email(user.email, user.full_name, user.role, ip)
+        return {
+            "verified": True,
+            "access_token": token,
+            "token_type": "bearer",
+            "user": _serialize_user(user),
+            "message": "Email verified and login successful.",
+        }
+
+    return {
+        "verified": True,
+        "role": user.role,
+        "message": "Email verified. Sign in with your email and password to upload your state medical licenses.",
+    }
+
+
+@router.post("/resend-otp")
+def resend_registration_otp(payload: EmailOtpResendRequest, db: Session = Depends(get_db)):
+    email_clean = payload.email.lower().strip()
+    user = db.execute(select(User).where(User.email == email_clean)).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="No account found with this email.")
+    if user.email_verified:
+        raise HTTPException(status_code=400, detail="This account is already verified. Sign in with your password.")
+
+    otp_code, mail_res = _issue_registration_otp(db, user)
+    res = {
+        "otp_sent": True,
+        "email": user.email,
+        "smtp_configured": smtp_configured(),
+        "message": "A new 6-digit verification OTP has been sent to your email.",
+    }
+    if settings.ENVIRONMENT == "development" and not mail_res.get("sent"):
+        res["dev_otp_code"] = otp_code
     return res
 
 
 @router.post("/login")
 def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)):
-    user = db.execute(select(User).where(User.email == payload.email.lower())).scalar_one_or_none()
+    user = db.execute(select(User).where(User.email == payload.email.lower().strip())).scalar_one_or_none()
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated.")
+    if not getattr(user, "email_verified", True):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_type": "EMAIL_NOT_VERIFIED",
+                "email": user.email,
+                "message": "Please verify your registration Email OTP before signing in.",
+            },
+        )
 
-    # Doctors & Admins require 2-step TOTP MFA verification
     if user.role in ("doctor", "admin") and user.mfa_enabled and user.mfa_secret:
         mfa_challenge, _ = create_access_token(
             user_id=user.id, role=user.role, mfa_verified=False, token_type="mfa_challenge", expires_minutes=10
@@ -234,12 +362,13 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
             "mfa_challenge_token": mfa_challenge,
             "role": user.role,
             "email": user.email,
-            "message": "Enter the 6-digit TOTP authenticator code to complete HIPAA MFA login.",
+            "message": "Enter the 6-digit authenticator code to complete sign in.",
         }
         if settings.ENVIRONMENT == "development":
             res["dev_totp_code"] = pyotp.TOTP(user.mfa_secret).now()
         return res
 
+    ip = request.client.host if request.client else None
     token, _ = create_access_token(user_id=user.id, role=user.role, mfa_verified=True)
     record_audit_event(
         db,
@@ -248,9 +377,10 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         resource_id=user.id,
         actor_user_id=user.id,
         actor_role=user.role,
-        ip_address=request.client.host if request.client else None,
-        details={"mfa_used": False},
+        ip_address=ip,
+        details={"email": user.email, "mfa_used": False},
     )
+    send_login_success_email(user.email, user.full_name, user.role, ip)
     return {"access_token": token, "token_type": "bearer", "mfa_required": False, "user": _serialize_user(user)}
 
 
@@ -264,6 +394,7 @@ def verify_mfa(payload: MfaVerifyRequest, request: Request, db: Session = Depend
     if not user or not user.mfa_secret:
         raise HTTPException(status_code=401, detail="MFA account not found.")
 
+    ip = request.client.host if request.client else None
     if not verify_mfa_code(user.mfa_secret, payload.code):
         record_audit_event(
             db,
@@ -272,7 +403,8 @@ def verify_mfa(payload: MfaVerifyRequest, request: Request, db: Session = Depend
             resource_id=user.id,
             actor_user_id=user.id,
             actor_role=user.role,
-            ip_address=request.client.host if request.client else None,
+            ip_address=ip,
+            details={"email": user.email},
         )
         raise HTTPException(status_code=401, detail="Invalid or expired 6-digit authenticator code.")
 
@@ -284,9 +416,10 @@ def verify_mfa(payload: MfaVerifyRequest, request: Request, db: Session = Depend
         resource_id=user.id,
         actor_user_id=user.id,
         actor_role=user.role,
-        ip_address=request.client.host if request.client else None,
-        details={"mfa_used": True},
+        ip_address=ip,
+        details={"email": user.email, "mfa_used": True},
     )
+    send_login_success_email(user.email, user.full_name, user.role, ip)
     return {"access_token": token, "token_type": "bearer", "mfa_required": False, "user": _serialize_user(user)}
 
 
@@ -327,6 +460,6 @@ def logout(
         actor_user_id=current_user.id,
         actor_role=current_user.role,
         ip_address=request.client.host if request.client else None,
-        details={"reason": payload.reason},
+        details={"reason": payload.reason, "email": current_user.email},
     )
     return {"status": "logged_out", "audit_action": action}

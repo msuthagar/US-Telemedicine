@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Home, LogOut, PhoneCall, Timer } from 'lucide-react';
+import { LogOut } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { PulseMark } from './fx/Logo';
 import ScrollProgress from './fx/ScrollProgress';
@@ -9,7 +9,7 @@ import SplitText from './fx/SplitText';
 import { C, SERIF, SANS } from './ui/kit';
 import { EASE } from '../lib/fx';
 
-const ROLE = { patient: 'Patient portal', doctor: 'Doctor workspace', admin: 'Staff console' };
+const ROLE = { patient: 'Patient portal', doctor: 'Doctor workspace', admin: 'System admin' };
 const mmss = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 
 function Icon({ icon, className }) {
@@ -52,23 +52,20 @@ export default function PortalShell(props) {
 
   const out = async () => {
     await logout('user_logout');
-    navigate('/', { replace: true });
+    navigate('/auth', { replace: true });
   };
 
   return (
     <div className="relative min-h-screen overflow-x-clip lg:grid lg:grid-cols-[18.5rem_1fr]" style={{ backgroundColor: C.frost, color: C.navy, fontFamily: SANS }}>
       <ScrollProgress />
 
-      {/* Sidebar (desktop) */}
-      <aside className="relative hidden overflow-hidden lg:flex lg:h-screen lg:flex-col lg:justify-between lg:p-6 lg:sticky lg:top-0" style={{ backgroundColor: C.navy, color: C.frost }}>
-        <motion.div aria-hidden="true" className="pointer-events-none absolute -left-24 -top-24 h-80 w-80 rounded-full" style={{ background: 'radial-gradient(closest-side, rgba(98,167,234,0.45), transparent 70%)' }} animate={{ x: [0, 40, 0], y: [0, 30, 0] }} transition={{ duration: 18, repeat: Infinity, ease: 'easeInOut' }} />
-        <motion.div aria-hidden="true" className="pointer-events-none absolute -bottom-32 -right-24 h-80 w-80 rounded-full" style={{ background: 'radial-gradient(closest-side, rgba(242,234,30,0.22), transparent 70%)' }} animate={{ x: [0, -30, 0], y: [0, -40, 0] }} transition={{ duration: 22, repeat: Infinity, ease: 'easeInOut' }} />
-
+      {/* Sidebar (desktop) — flat plain solid navy, no glassmorphism */}
+      <aside className="relative hidden overflow-y-auto lg:flex lg:h-screen lg:flex-col lg:justify-between lg:p-6 lg:sticky lg:top-0" style={{ backgroundColor: C.navy, color: C.frost }}>
         <div className="relative">
-          <Link to="/" className="inline-flex items-center gap-3" aria-label="US Telemedicine home">
+          <div className="inline-flex items-center gap-3">
             <PulseMark className="h-9 w-9" />
             <span className="text-[1.2rem] tracking-[-0.02em]" style={{ fontFamily: SERIF }}>US Telemedicine</span>
-          </Link>
+          </div>
           <p className="mt-8 text-xs font-semibold uppercase tracking-[0.18em]" style={{ color: C.glacier }}>{ROLE[role] || 'Portal'}</p>
 
           <nav className="mt-3 space-y-1.5" aria-label="Portal sections">
@@ -80,11 +77,11 @@ export default function PortalShell(props) {
                   type="button"
                   initial={{ opacity: 0, x: -16 }}
                   animate={{ opacity: 1, x: 0 }}
-                  transition={{ duration: 0.6, ease: EASE, delay: 0.1 + i * 0.07 }}
+                  transition={{ duration: 0.5, ease: EASE, delay: 0.06 + i * 0.05 }}
                   onClick={() => onChange(t.id)}
                   aria-current={on ? 'page' : undefined}
                   className="relative flex w-full items-center gap-3 rounded-2xl px-4 py-3 text-left text-[0.92rem] font-medium transition-colors"
-                  style={{ color: on ? C.navy : 'rgba(238,244,252,0.8)' }}
+                  style={{ color: on ? C.navy : 'rgba(238,244,252,0.82)' }}
                 >
                   {on ? <motion.span layoutId="portal-nav" className="absolute inset-0 rounded-2xl" style={{ backgroundColor: C.lemon }} transition={{ type: 'spring', stiffness: 380, damping: 34 }} /> : null}
                   <span className="relative z-10 flex w-full items-center gap-3">
@@ -98,63 +95,57 @@ export default function PortalShell(props) {
           </nav>
         </div>
 
-        <div className="relative space-y-4">
-          <div className="rounded-2xl p-4" style={{ backgroundColor: 'rgba(238,244,252,0.07)', border: '1px solid rgba(98,167,234,0.3)' }}>
-            <div className="flex items-center justify-between text-xs" style={{ color: 'rgba(238,244,252,0.7)' }}>
-              <span className="inline-flex items-center gap-1.5"><Timer className="h-3.5 w-3.5" /> HIPAA session</span>
-              <button type="button" onClick={() => window.dispatchEvent(new Event('hipaa-demo-warning'))} className="underline underline-offset-2 transition-opacity hover:opacity-70">Preview warning</button>
-            </div>
-            <p className="mt-2 text-[2rem] font-light leading-none tabular-nums" style={{ fontFamily: SERIF, color: low ? C.coral : C.lemon }}>{mmss(shown)}</p>
-            <div className="mt-3 h-1 overflow-hidden rounded-full" style={{ backgroundColor: 'rgba(238,244,252,0.12)' }}>
+        <div className="relative mt-6 space-y-4">
+          {/* Clean borderless idle timeout countdown */}
+          <div className="px-1">
+            <p className="text-[2rem] font-light leading-none tabular-nums" style={{ fontFamily: SERIF, color: low ? C.coral : C.lemon }}>{mmss(shown)}</p>
+            <div className="mt-2.5 h-1 overflow-hidden rounded-full" style={{ backgroundColor: 'rgba(238,244,252,0.14)' }}>
               <div className="h-full rounded-full transition-all duration-1000 ease-linear" style={{ width: `${Math.max(0, Math.min(100, (shown / max) * 100))}%`, backgroundColor: low ? C.coral : C.glacier }} />
             </div>
-            <p className="mt-2 text-[0.7rem]" style={{ color: 'rgba(238,244,252,0.55)' }}>Signs you out after {Math.round(max / 60)} idle minutes</p>
+            <p className="mt-2 text-[0.72rem]" style={{ color: 'rgba(238,244,252,0.65)' }}>Signs you out after {Math.round(max / 60)} idle minutes</p>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 pt-1">
             <div className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-sm font-semibold" style={{ backgroundColor: C.glacier, color: C.navy }}>{String(displayName).trim().charAt(0).toUpperCase()}</div>
             <div className="min-w-0">
               <p className="truncate text-sm font-medium">{displayName}</p>
-              {user && user.email ? <p className="truncate text-xs" style={{ color: 'rgba(238,244,252,0.55)' }}>{user.email}</p> : null}
+              {user && user.email ? <p className="truncate text-xs" style={{ color: 'rgba(238,244,252,0.58)' }}>{user.email}</p> : null}
             </div>
           </div>
-          <div className="flex gap-2">
-            <Link to="/" className="flex flex-1 items-center justify-center gap-2 rounded-full py-2.5 text-sm transition-colors hover:bg-[#EEF4FC]/10" style={{ border: '1px solid rgba(238,244,252,0.2)' }}><Home className="h-4 w-4" /> Home</Link>
-            <button type="button" onClick={out} className="flex flex-1 items-center justify-center gap-2 rounded-full py-2.5 text-sm font-semibold transition-colors hover:bg-[#F7F17A]" style={{ backgroundColor: C.lemon, color: C.navy }}><LogOut className="h-4 w-4" /> Sign out</button>
-          </div>
+
+          <button
+            type="button"
+            onClick={out}
+            className="flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-sm font-semibold transition-colors hover:bg-[#F7F17A]"
+            style={{ backgroundColor: C.lemon, color: C.navy }}
+          >
+            <LogOut className="h-4 w-4" /> Sign out
+          </button>
         </div>
       </aside>
 
-      {/* Mobile top bar */}
-      <header className="sticky top-0 z-40 flex items-center justify-between px-4 py-3 lg:hidden" style={{ backgroundColor: 'rgba(12,27,72,0.94)', color: C.frost, backdropFilter: 'blur(12px)', WebkitBackdropFilter: 'blur(12px)' }}>
-        <Link to="/" className="inline-flex items-center gap-2"><PulseMark className="h-8 w-8" /><span className="text-base" style={{ fontFamily: SERIF }}>US Telemedicine</span></Link>
+      {/* Mobile top bar — flat solid navy */}
+      <header className="sticky top-0 z-40 flex items-center justify-between px-4 py-3 lg:hidden" style={{ backgroundColor: C.navy, color: C.frost }}>
+        <span className="inline-flex items-center gap-2"><PulseMark className="h-8 w-8" /><span className="text-base" style={{ fontFamily: SERIF }}>US Telemedicine</span></span>
         <div className="flex items-center gap-2">
-          <span className="rounded-full px-3 py-1 text-xs font-semibold tabular-nums" style={{ backgroundColor: 'rgba(238,244,252,0.1)', color: low ? C.coral : C.lemon }}>{mmss(shown)}</span>
+          <span className="rounded-full px-3 py-1 text-xs font-semibold tabular-nums" style={{ backgroundColor: 'rgba(238,244,252,0.12)', color: low ? C.coral : C.lemon }}>{mmss(shown)}</span>
           <button type="button" onClick={out} aria-label="Sign out" className="grid h-9 w-9 place-items-center rounded-full" style={{ backgroundColor: C.lemon, color: C.navy }}><LogOut className="h-4 w-4" /></button>
         </div>
       </header>
 
-      {/* Main */}
+      {/* Main content area — clean solid frost, no glossy blobs */}
       <div className="relative min-w-0">
-        <motion.div aria-hidden="true" className="pointer-events-none absolute -right-40 -top-40 h-[34rem] w-[34rem] rounded-full" style={{ background: 'radial-gradient(closest-side, rgba(98,167,234,0.3), transparent 70%)' }} animate={{ x: [0, -50, 0], y: [0, 40, 0] }} transition={{ duration: 20, repeat: Infinity, ease: 'easeInOut' }} />
-        <motion.div aria-hidden="true" className="pointer-events-none absolute -left-32 top-[40%] h-[26rem] w-[26rem] rounded-full" style={{ background: 'radial-gradient(closest-side, rgba(242,234,30,0.16), transparent 70%)' }} animate={{ x: [0, 40, 0], y: [0, -30, 0] }} transition={{ duration: 26, repeat: Infinity, ease: 'easeInOut' }} />
-
         <main className="relative px-4 pb-32 pt-8 sm:px-8 lg:px-12 lg:pb-16 lg:pt-12">
           <div className="mx-auto max-w-[1180px]">
-            <div className="mb-8 flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <h1 className="text-[clamp(2rem,4.6vw,3.6rem)] font-light leading-[1.02] tracking-[-0.03em]" style={{ fontFamily: SERIF }}>
-                  <SplitText key={title} text={title} by="word" play />
-                </h1>
-                {subtitle ? <motion.p key={`s-${title}`} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.8, ease: EASE, delay: 0.3 }} className="mt-3 max-w-2xl text-[1.02rem] leading-relaxed" style={{ color: 'rgba(12,27,72,0.65)' }}>{subtitle}</motion.p> : null}
-              </div>
-              <a href="tel:911" className="inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-semibold" style={{ backgroundColor: 'rgba(255,94,77,0.12)', color: '#C23B2B', border: '1px solid rgba(255,94,77,0.4)' }}>
-                <PhoneCall className="h-3.5 w-3.5" /> Emergency? 911 &middot; 988
-              </a>
+            <div className="mb-8">
+              <h1 className="text-[clamp(2rem,4.6vw,3.4rem)] font-light leading-[1.04] tracking-[-0.03em]" style={{ fontFamily: SERIF }}>
+                <SplitText key={title} text={title} by="word" play />
+              </h1>
+              {subtitle ? <motion.p key={`s-${title}`} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.6, ease: EASE, delay: 0.2 }} className="mt-3 max-w-2xl text-[1.02rem] leading-relaxed" style={{ color: 'rgba(12,27,72,0.65)' }}>{subtitle}</motion.p> : null}
             </div>
 
             <AnimatePresence mode="wait">
-              <motion.div key={String(active)} initial={{ opacity: 0, y: 26 }} animate={{ opacity: 1, y: 0, transition: { duration: 0.6, ease: EASE } }} exit={{ opacity: 0, y: -14, transition: { duration: 0.2 } }}>
+              <motion.div key={String(active)} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0, transition: { duration: 0.45, ease: EASE } }} exit={{ opacity: 0, y: -12, transition: { duration: 0.18 } }}>
                 {children}
               </motion.div>
             </AnimatePresence>
@@ -162,9 +153,9 @@ export default function PortalShell(props) {
         </main>
       </div>
 
-      {/* Mobile bottom nav */}
+      {/* Mobile bottom nav — flat solid navy */}
       {tabs.length > 0 && (
-        <nav className="fixed inset-x-0 bottom-0 z-40 flex justify-around px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-2 lg:hidden" style={{ backgroundColor: 'rgba(12,27,72,0.96)', backdropFilter: 'blur(14px)', WebkitBackdropFilter: 'blur(14px)' }} aria-label="Portal sections">
+        <nav className="fixed inset-x-0 bottom-0 z-40 flex justify-around px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-2 lg:hidden" style={{ backgroundColor: C.navy }} aria-label="Portal sections">
           {tabs.map((t) => {
             const on = t.id === active;
             return (
